@@ -1,0 +1,7 @@
+{
+    "type": "module",
+    "license": "MIT",
+    "scripts": {
+        "test": "node --test test/engine.test.mjs test/server.test.mjs"
+    }
+}

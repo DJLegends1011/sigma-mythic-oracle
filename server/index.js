@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: MIT
+// Mythic Oracle — Server half for Project Σ (API 2.12+).
+// Provides SQLite persistence with FK cascade, real crypto d100 Fate/Chaos/UNE engine,
+// prompt blocks, custom macros, OOC Assistant context source, and background Scene Director jobs.
+import crypto from 'node:crypto';
+import { BUILTIN_PRESETS } from '../shared/tables.js';
+import {
+    clampChaos, resolvePresetData, validatePreset, rollFateQuestion,
+    generateUneNpc, rollMeaning, generateRandomEvent, rollSceneCheck, getBuiltinPreset,
+} from '../shared/engine.js';
+import {
+    buildAnalyzerMessages, parseAnalyzerOutput, buildInitSceneMessages,
+    buildDirectorMessages, parseDirectorOutput, formatStateBlock, formatVerdictBlock, extractJson,
+} from '../shared/prompts.js';
+
+const LOG_MAX = 250;
+const TURNS_MAX = 150;
+const PLACEMENTS = ['pre_history', 'post_history', 'at_depth', 'none'];
+const ROLES = ['system', 'user', 'assistant'];
+const EFFORTS = ['low', 'medium', 'high'];
+
+const clampInt = (v, lo, hi, dflt) => {
+    const n = Number.parseInt(v, 10);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+};
+const safeJson = (s, fallback) => { try { return JSON.parse(s); } catch { return fallback; } };
+const cryptoRng = () => crypto.randomBytes(4).readUInt32BE(0) / 0x100000000;
+
+// Append-only migrations; FK cascade keeps message snapshots synced on delete/renumber.
+export const migrations = [
+    `CREATE TABLE x_mythic_oracle_chats (
+        chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        preset_id TEXT NOT NULL DEFAULT 'classic',
+        chaos INTEGER NOT NULL DEFAULT 5,
+        scene_number INTEGER NOT NULL DEFAULT 1,
+        scene_summary TEXT NOT NULL DEFAULT '',
+        characters TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(characters)),
+        threads TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(threads)),
+        pending TEXT CHECK (pending IS NULL OR json_valid(pending)),
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE x_mythic_oracle_turns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        msg_digest TEXT NOT NULL,
+        seq INTEGER,
+        data TEXT NOT NULL CHECK (json_valid(data)),
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX x_mythic_oracle_turns_lookup ON x_mythic_oracle_turns(chat_id, msg_digest);
+    CREATE INDEX x_mythic_oracle_turns_seq ON x_mythic_oracle_turns(chat_id, seq);
+    CREATE TABLE x_mythic_oracle_snapshots (
+        chat_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        digest TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (json_valid(state)),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, seq, digest),
+        FOREIGN KEY (chat_id, seq) REFERENCES chat_messages(chat_id, seq) ON DELETE CASCADE ON UPDATE CASCADE
+    ) WITHOUT ROWID;
+    CREATE INDEX x_mythic_oracle_snapshots_walk ON x_mythic_oracle_snapshots(chat_id, seq);
+    CREATE TABLE x_mythic_oracle_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        seq INTEGER,
+        kind TEXT NOT NULL,
+        entry TEXT NOT NULL CHECK (json_valid(entry)),
+        at INTEGER NOT NULL
+    );
+    CREATE INDEX x_mythic_oracle_log_chat ON x_mythic_oracle_log(chat_id, id);
+    CREATE TABLE x_mythic_oracle_presets (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        data TEXT NOT NULL CHECK (json_valid(data)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );`,
+];
+
+export function register(router, ctx) {
+    const ID = ctx.manifest.id;
+    const setting = (db, k) => ctx.setting(db, k);
+    const { shown: shownText, digest: digestOf } = ctx.messages;
+
+    const reportChat = (db, chatId, fields = ['state']) => {
+        ctx.report(db, { entity: 'chat', op: 'updated', ids: [chatId], fields: fields.map(f => `${ID}.${f}`) });
+    };
+
+    // ---- Presets
+    function listPresets(db) {
+        const builtIn = Object.values(BUILTIN_PRESETS).map(p => ({
+            id: p.id, name: p.name, description: p.description, builtIn: true,
+        }));
+        const custom = db.prepare('SELECT id, name, description, created_at, updated_at FROM x_mythic_oracle_presets ORDER BY name COLLATE NOCASE').all()
+            .map(r => ({ id: r.id, name: r.name, description: r.description, builtIn: false, createdAt: r.created_at, updatedAt: r.updated_at }));
+        return [...builtIn, ...custom];
+    }
+
+    function getPresetData(db, presetId) {
+        if (presetId && BUILTIN_PRESETS[presetId]) return resolvePresetData(BUILTIN_PRESETS[presetId].data);
+        if (presetId) {
+            const row = db.prepare('SELECT data FROM x_mythic_oracle_presets WHERE id = ?').get(presetId);
+            if (row) return resolvePresetData(safeJson(row.data, null));
+        }
+        const fallbackId = setting(db, 'defaultPreset') || 'classic';
+        return resolvePresetData(getBuiltinPreset(fallbackId).data);
+    }
+
+    // ---- Chat State
+    function defaultState(db) {
+        return {
+            enabled: setting(db, 'enabledByDefault') === true,
+            presetId: setting(db, 'defaultPreset') || 'classic',
+            chaos: clampChaos(setting(db, 'defaultChaos')),
+            sceneNumber: 1,
+            sceneSummary: '',
+            characters: [],
+            threads: [],
+            pending: null,
+            updatedAt: Date.now(),
+        };
+    }
+
+    function readState(db, chatId) {
+        const row = db.prepare('SELECT * FROM x_mythic_oracle_chats WHERE chat_id = ?').get(chatId);
+        if (!row) return defaultState(db);
+        return {
+            enabled: !!row.enabled,
+            presetId: row.preset_id || 'classic',
+            chaos: clampChaos(row.chaos),
+            sceneNumber: Math.max(1, row.scene_number || 1),
+            sceneSummary: row.scene_summary || '',
+            characters: safeJson(row.characters, []),
+            threads: safeJson(row.threads, []),
+            pending: row.pending ? safeJson(row.pending, null) : null,
+            updatedAt: row.updated_at,
+        };
+    }
+
+    function writeState(db, chatId, next) {
+        const now = Date.now();
+        db.prepare(`INSERT INTO x_mythic_oracle_chats
+            (chat_id, enabled, preset_id, chaos, scene_number, scene_summary, characters, threads, pending, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                preset_id = excluded.preset_id,
+                chaos = excluded.chaos,
+                scene_number = excluded.scene_number,
+                scene_summary = excluded.scene_summary,
+                characters = excluded.characters,
+                threads = excluded.threads,
+                pending = excluded.pending,
+                updated_at = excluded.updated_at`).run(
+            chatId,
+            next.enabled ? 1 : 0,
+            String(next.presetId || 'classic'),
+            clampChaos(next.chaos),
+            Math.max(1, Math.round(Number(next.sceneNumber) || 1)),
+            String(next.sceneSummary || '').slice(0, 1000),
+            JSON.stringify(Array.isArray(next.characters) ? next.characters : []),
+            JSON.stringify(Array.isArray(next.threads) ? next.threads : []),
+            next.pending ? JSON.stringify(next.pending) : null,
+            now,
+        );
+    }
+
+    function addLog(db, chatId, kind, entry, seq = null) {
+        db.prepare('INSERT INTO x_mythic_oracle_log (chat_id, seq, kind, entry, at) VALUES (?, ?, ?, ?, ?)')
+            .run(chatId, seq, kind, JSON.stringify(entry), Date.now());
+        db.prepare(`DELETE FROM x_mythic_oracle_log WHERE chat_id = ? AND id <= (
+            SELECT id FROM x_mythic_oracle_log WHERE chat_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+        )`).run(chatId, chatId, LOG_MAX);
+    }
+
+    function readLog(db, chatId, limit = 80) {
+        return db.prepare('SELECT id, seq, kind, entry, at FROM x_mythic_oracle_log WHERE chat_id = ? ORDER BY id DESC LIMIT ?')
+            .all(chatId, limit)
+            .map(r => ({ id: r.id, seq: r.seq, kind: r.kind, at: r.at, ...safeJson(r.entry, {}) }));
+    }
+
+    function saveTurn(db, chatId, msgDigest, data, seq = null) {
+        db.prepare('DELETE FROM x_mythic_oracle_turns WHERE chat_id = ? AND msg_digest = ?').run(chatId, msgDigest);
+        db.prepare('INSERT INTO x_mythic_oracle_turns (chat_id, msg_digest, seq, data, created_at) VALUES (?, ?, ?, ?, ?)')
+            .run(chatId, msgDigest, seq, JSON.stringify(data), Date.now());
+        db.prepare(`DELETE FROM x_mythic_oracle_turns WHERE chat_id = ? AND id <= (
+            SELECT id FROM x_mythic_oracle_turns WHERE chat_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+        )`).run(chatId, chatId, TURNS_MAX);
+    }
+
+    function readTurns(db, chatId, limit = 60) {
+        return db.prepare('SELECT id, msg_digest, seq, data, created_at FROM x_mythic_oracle_turns WHERE chat_id = ? ORDER BY id DESC LIMIT ?')
+            .all(chatId, limit)
+            .map(r => ({ id: r.id, msgDigest: r.msg_digest, seq: r.seq, createdAt: r.created_at, ...safeJson(r.data, {}) }));
+    }
+
+    function findTurnForDigest(db, chatId, msgDigest) {
+        if (!msgDigest) return null;
+        const row = db.prepare('SELECT id, msg_digest, seq, data, created_at FROM x_mythic_oracle_turns WHERE chat_id = ? AND msg_digest = ? ORDER BY id DESC LIMIT 1')
+            .get(chatId, msgDigest);
+        if (!row) return null;
+        return { id: row.id, msgDigest: row.msg_digest, seq: row.seq, createdAt: row.created_at, ...safeJson(row.data, {}) };
+    }
+
+    function saveSnapshot(db, chatId, seq, digest, state) {
+        if (seq == null || !digest) return;
+        const slim = {
+            chaos: state.chaos,
+            sceneNumber: state.sceneNumber,
+            sceneSummary: state.sceneSummary,
+            characters: state.characters,
+            threads: state.threads,
+        };
+        db.prepare('INSERT OR REPLACE INTO x_mythic_oracle_snapshots (chat_id, seq, digest, state, created_at) VALUES (?, ?, ?, ?, ?)')
+            .run(chatId, seq, digest, JSON.stringify(slim), Date.now());
+    }
+
+    // ---- History formatting helper
+    function recentHistoryText(db, chatId, maxTurns = 10) {
+        const chat = ctx.prompt.read(db, chatId);
+        if (!chat || !chat.history.length) return { text: '', chat };
+        const slice = chat.history.slice(-maxTurns);
+        const lines = slice.map(({ msg }) => {
+            const who = msg.is_user ? (chat.userName || 'Player') : (chat.charName || 'Character');
+            return `${who}: ${shownText(msg).slice(0, 1800)}`;
+        });
+        return { text: lines.join('\n\n'), chat };
+    }
+
+    function llmParams(db, { json = true } = {}) {
+        const maxTokens = clampInt(setting(db, 'maxTokens'), 256, 16000, 1024);
+        const effort = setting(db, 'reasoning');
+        const params = { maxTokens, temperature: 0.25, ...(json ? { json: true } : {}) };
+        if (EFFORTS.includes(effort)) params.reasoning = { effort };
+        return params;
+    }
+
+    function latestTurnForPrompt(db, chatId, state) {
+        const chat = ctx.prompt.read(db, chatId);
+        const history = chat?.history || [];
+        let lastUser = null;
+        for (let i = history.length - 1; i >= 0; i--) {
+            if (history[i].msg?.is_user) { lastUser = history[i]; break; }
+        }
+        const digest = lastUser ? digestOf(shownText(lastUser.msg)) : null;
+        const turn = digest ? findTurnForDigest(db, chatId, digest) : null;
+        const pending = state.pending;
+        if (!turn && !pending) return null;
+        return {
+            rolls: [...(turn?.rolls || []), ...(pending?.rolls || [])],
+            events: [...(turn?.events || []), ...(pending?.events || [])],
+            sceneCheck: pending?.sceneCheck || turn?.sceneCheck || null,
+        };
+    }
+
+    // ---- Prompt Blocks
+    ctx.prompt.addBlock({
+        id: 'state',
+        position: 'at_depth',
+        depth: 0,
+        role: 'system',
+        text: ({ db, chatId }) => {
+            if (!chatId) return '';
+            const state = readState(db, chatId);
+            if (!state.enabled) return '';
+            const placement = PLACEMENTS.includes(setting(db, 'placement')) ? setting(db, 'placement') : 'at_depth';
+            if (placement === 'none') return '';
+            const text = formatStateBlock(state);
+            if (!text) return '';
+            const role = ROLES.includes(setting(db, 'role')) ? setting(db, 'role') : 'system';
+            const depth = clampInt(setting(db, 'depth'), 0, 20, 0);
+            return { text, position: placement, depth, role, order: 90 };
+        },
+    });
+
+    ctx.prompt.addBlock({
+        id: 'verdict',
+        position: 'at_depth',
+        depth: 0,
+        role: 'system',
+        text: ({ db, chatId }) => {
+            if (!chatId) return '';
+            const state = readState(db, chatId);
+            if (!state.enabled) return '';
+            const placement = PLACEMENTS.includes(setting(db, 'placement')) ? setting(db, 'placement') : 'at_depth';
+            if (placement === 'none') return '';
+            const turn = latestTurnForPrompt(db, chatId, state);
+            const text = formatVerdictBlock(turn, setting(db, 'narrationRules'));
+            if (!text) return '';
+            const role = ROLES.includes(setting(db, 'role')) ? setting(db, 'role') : 'system';
+            return { text, position: 'at_depth', depth: 0, role, order: 110 };
+        },
+    });
+
+    // ---- Custom Macros
+    ctx.macros.add('mythic_chaos', ({ db, chatId }) => (chatId ? String(readState(db, chatId).chaos) : '5'));
+    ctx.macros.add('mythic_scene', ({ db, chatId }) => {
+        if (!chatId) return '';
+        const s = readState(db, chatId);
+        return `Scene #${s.sceneNumber}${s.sceneSummary ? `: ${s.sceneSummary}` : ''}`;
+    });
+    ctx.macros.add('mythic_threads', ({ db, chatId }) => {
+        if (!chatId) return '';
+        const list = (readState(db, chatId).threads || []).filter(t => t.status !== 'resolved').map(t => `- ${t.title}`);
+        return list.join('\n');
+    });
+    ctx.macros.add('mythic_characters', ({ db, chatId }) => {
+        if (!chatId) return '';
+        const list = (readState(db, chatId).characters || []).filter(c => c.active !== false)
+            .map(c => `- ${c.name} (${c.type})${c.une ? `: ${c.une.modifier} ${c.une.noun} — ${c.une.motivation_verb} ${c.une.motivation_noun}` : ''}`);
+        return list.join('\n');
+    });
+    ctx.macros.add('mythic_verdict', ({ db, chatId }) => {
+        if (!chatId) return '';
+        const s = readState(db, chatId);
+        return formatVerdictBlock(latestTurnForPrompt(db, chatId, s), setting(db, 'narrationRules'));
+    });
+    ctx.macros.add('mythic_state', ({ db, chatId }) => (chatId ? formatStateBlock(readState(db, chatId)) : ''));
+
+    // ---- OOC Assistant Context Source
+    ctx.assistant.addSource({
+        id: 'state',
+        label: 'Mythic Oracle (Chaos, NPCs, Threads, Log)',
+        defaultOn: true,
+        read: ({ db, chatId }) => {
+            if (!chatId) return '';
+            const s = readState(db, chatId);
+            if (!s.enabled) return '';
+            const parts = [formatStateBlock(s)];
+            const log = readLog(db, chatId, 8);
+            if (log.length) {
+                parts.push('Recent Oracle Log:');
+                for (const item of log) {
+                    parts.push(`- [${item.kind}] ${item.summary || item.focus || item.question || ''}`);
+                }
+            }
+            const sample = JSON.stringify({ question: 'Does the guard notice?', odds: '50/50' });
+            parts.push(`You can suggest an interactive Fate Roll button by emitting a fenced mythic-oracle-roll JSON block: ${sample}`);
+            return parts.join('\n');
+        },
+    });
+
+    // ---- Background Scene Director Job
+    const directorKey = (chatId) => `director:${chatId}`;
+    const isWorking = (db, chatId) => ctx.jobs.list(db).some(j => j.key === directorKey(chatId) && (j.status === 'queued' || j.status === 'running'));
+
+    async function runDirectorPass(db, chatId, { signal } = {}) {
+        const state = readState(db, chatId);
+        if (!state.enabled) return;
+        const presetData = getPresetData(db, state.presetId);
+        const { text: historyText, chat } = recentHistoryText(db, chatId, clampInt(setting(db, 'historyTurns'), 4, 30, 10));
+        if (!chat || !chat.history.length) return;
+        const lastEntry = chat.history[chat.history.length - 1];
+
+        const messages = buildDirectorMessages({
+            state,
+            historyText,
+            customPrompt: setting(db, 'directorPrompt'),
+            fence: ctx.prompt.fence,
+        });
+
+        const ans = await ctx.llm.chat(db, {
+            messages,
+            profileSetting: 'directorProfileId',
+            chatId,
+            params: llmParams(db, { json: true }),
+        }, { signal });
+
+        if (signal?.aborted) return;
+        const parsed = parseDirectorOutput(ans.content);
+        if (!parsed) throw new Error('Scene Director returned invalid JSON');
+
+        db.transaction(() => {
+            if (!ctx.stores.chats.chatExists(db, chatId)) return;
+            const cur = readState(db, chatId);
+            const oldChaos = cur.chaos;
+            if (parsed.sceneOutcome === 'chaotic') cur.chaos = clampChaos(cur.chaos + 1);
+            else if (parsed.sceneOutcome === 'player_in_control') cur.chaos = clampChaos(cur.chaos - 1);
+
+            if (parsed.sceneSummary) cur.sceneSummary = parsed.sceneSummary;
+
+            const byName = new Map(cur.characters.map(c => [c.name.toLowerCase(), c]));
+            for (const rem of parsed.removeCharacters) {
+                const hit = byName.get(rem.toLowerCase());
+                if (hit) hit.active = false;
+            }
+            for (const add of parsed.addCharacters) {
+                const key = add.name.toLowerCase();
+                if (!byName.has(key)) {
+                    const npc = {
+                        id: `npc_${crypto.randomBytes(4).toString('hex')}`,
+                        name: add.name,
+                        type: add.type || 'NPC',
+                        notes: add.notes || '',
+                        une: generateUneNpc(presetData.une, { rng: cryptoRng }),
+                        active: true,
+                    };
+                    cur.characters.push(npc);
+                    byName.set(key, npc);
+                } else {
+                    const hit = byName.get(key);
+                    hit.active = true;
+                    if (add.notes) hit.notes = add.notes;
+                }
+            }
+
+            const byTitle = new Map(cur.threads.map(t => [t.title.toLowerCase(), t]));
+            for (const resTitle of parsed.resolveThreads) {
+                const hit = byTitle.get(resTitle.toLowerCase());
+                if (hit) hit.status = 'resolved';
+            }
+            for (const addTitle of parsed.addThreads) {
+                if (!byTitle.has(addTitle.toLowerCase())) {
+                    const th = { id: `th_${crypto.randomBytes(4).toString('hex')}`, title: addTitle, status: 'active' };
+                    cur.threads.push(th);
+                    byTitle.set(addTitle.toLowerCase(), th);
+                }
+            }
+
+            cur.pending = null;
+            writeState(db, chatId, cur);
+            saveSnapshot(db, chatId, lastEntry.seq, digestOf(shownText(lastEntry.msg)), cur);
+            addLog(db, chatId, 'director', {
+                outcome: parsed.sceneOutcome,
+                chaosBefore: oldChaos,
+                chaosAfter: cur.chaos,
+                justification: parsed.justification,
+                summary: `${parsed.sceneOutcome} (Chaos ${oldChaos} -> ${cur.chaos})${parsed.justification ? `: ${parsed.justification}` : ''}`,
+            }, lastEntry.seq);
+            reportChat(db, chatId, ['state', 'log']);
+        })();
+    }
+
+    // Watch library writes: link saved user message seq to its turn, and trigger auto Scene Director on assistant replies
+    ctx.events.on((records, { db }) => {
+        for (const rec of records) {
+            if (rec.entity !== 'message' || rec.op !== 'created' || !rec.chatId) continue;
+            const chatId = rec.chatId;
+            const state = readState(db, chatId);
+            if (!state.enabled) continue;
+            const seqs = Array.isArray(rec.ids) ? rec.ids : [];
+            if (!seqs.length) continue;
+
+            const chat = ctx.prompt.read(db, chatId);
+            if (!chat) continue;
+            let sawAssistantReply = false;
+
+            for (const seq of seqs) {
+                const entry = chat.history.find(h => h.seq === seq);
+                if (!entry) continue;
+                const digest = digestOf(shownText(entry.msg));
+                if (entry.msg.is_user) {
+                    db.prepare('UPDATE x_mythic_oracle_turns SET seq = ? WHERE chat_id = ? AND msg_digest = ? AND seq IS NULL')
+                        .run(seq, chatId, digest);
+                    saveSnapshot(db, chatId, seq, digest, state);
+                } else {
+                    sawAssistantReply = true;
+                    if (state.pending) {
+                        state.pending = null;
+                        writeState(db, chatId, state);
+                        reportChat(db, chatId, ['state']);
+                    }
+                    saveSnapshot(db, chatId, seq, digest, state);
+                }
+            }
+
+            if (sawAssistantReply && setting(db, 'autoSceneUpdate') !== false) {
+                ctx.jobs.run(db, {
+                    key: directorKey(chatId),
+                    label: 'Mythic Oracle: updating scene',
+                    run: async (job) => {
+                        job.progress({ note: 'Reviewing turn and Chaos Factor...' });
+                        await runDirectorPass(job.db, chatId, { signal: job.signal });
+                    },
+                });
+            }
+        }
+    });
+
+    // =========================================================================
+    // REST Routes (/api/ext/mythic-oracle/...)
+    // =========================================================================
+
+    router.get('/presets', (req, res) => {
+        res.json({ presets: listPresets(req.db) });
+    });
+
+    router.get('/presets/:id', (req, res) => {
+        const id = req.params.id;
+        if (BUILTIN_PRESETS[id]) return res.json({ preset: BUILTIN_PRESETS[id] });
+        const row = req.db.prepare('SELECT * FROM x_mythic_oracle_presets WHERE id = ?').get(id);
+        if (!row) return res.status(404).json({ error: 'Preset not found' });
+        res.json({
+            preset: {
+                id: row.id, name: row.name, description: row.description,
+                builtIn: false, data: safeJson(row.data, {}),
+            },
+        });
+    });
+
+    router.post('/presets', (req, res) => {
+        const check = validatePreset(req.body);
+        if (!check.ok) return res.status(400).json({ error: check.error });
+        const id = `custom_${crypto.randomBytes(4).toString('hex')}`;
+        const now = Date.now();
+        req.db.prepare('INSERT INTO x_mythic_oracle_presets (id, name, description, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(id, check.preset.name, check.preset.description, JSON.stringify(check.preset.data), now, now);
+        res.status(201).json({ id, preset: { id, ...check.preset, builtIn: false } });
+    });
+
+    router.delete('/presets/:id', (req, res) => {
+        const id = req.params.id;
+        if (BUILTIN_PRESETS[id]) return res.status(400).json({ error: 'Built-in presets cannot be deleted' });
+        const info = req.db.prepare('DELETE FROM x_mythic_oracle_presets WHERE id = ?').run(id);
+        if (!info.changes) return res.status(404).json({ error: 'Preset not found' });
+        res.json({ ok: true });
+    });
+
+    // ---- Chat state
+    router.get('/chats/:chatId', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const state = readState(req.db, chatId);
+        res.json({
+            state,
+            turns: readTurns(req.db, chatId, 60),
+            log: readLog(req.db, chatId, 80),
+            presets: listPresets(req.db),
+            working: isWorking(req.db, chatId),
+            settings: {
+                autoAnalyze: setting(req.db, 'autoAnalyze') !== false,
+                autoSceneUpdate: setting(req.db, 'autoSceneUpdate') !== false,
+                eventTrigger: setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles',
+            },
+        });
+    });
+
+    router.patch('/chats/:chatId', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const b = req.body || {};
+        const next = req.db.transaction(() => {
+            const cur = readState(req.db, chatId);
+            if (typeof b.enabled === 'boolean') cur.enabled = b.enabled;
+            if (typeof b.presetId === 'string' && b.presetId.trim()) cur.presetId = b.presetId.trim();
+            if (b.chaos !== undefined) cur.chaos = clampChaos(b.chaos);
+            if (b.sceneNumber !== undefined) cur.sceneNumber = Math.max(1, Math.round(Number(b.sceneNumber) || 1));
+            if (typeof b.sceneSummary === 'string') cur.sceneSummary = b.sceneSummary.slice(0, 1000);
+            if (Array.isArray(b.characters)) cur.characters = b.characters.slice(0, 100);
+            if (Array.isArray(b.threads)) cur.threads = b.threads.slice(0, 100);
+            writeState(req.db, chatId, cur);
+            reportChat(req.db, chatId, ['state']);
+            return cur;
+        })();
+        res.json({ state: next });
+    });
+
+    // ---- Before-send automatic Fate Analyzer + real d100 rolls
+    router.post('/chats/:chatId/analyze', ctx.requireChat, async (req, res) => {
+        const chatId = req.params.chatId;
+        const text = String(req.body?.text || '').trim();
+        if (!text) return res.json({ skipped: true });
+
+        const state = readState(req.db, chatId);
+        if (!state.enabled || setting(req.db, 'autoAnalyze') === false) return res.json({ skipped: true });
+
+        const msgDigest = digestOf(text);
+        const existing = findTurnForDigest(req.db, chatId, msgDigest);
+        if (existing && !req.body?.force) return res.json({ turn: existing, cached: true });
+
+        const presetData = getPresetData(req.db, state.presetId);
+        const { text: historyText } = recentHistoryText(req.db, chatId, clampInt(setting(req.db, 'historyTurns'), 4, 30, 10));
+        const maxQuestions = clampInt(setting(req.db, 'maxQuestions'), 1, 6, 3);
+
+        const messages = buildAnalyzerMessages({
+            state,
+            historyText,
+            playerMessage: text,
+            maxQuestions,
+            strictAntiBias: setting(req.db, 'strictAntiBias') !== false,
+            customPrompt: setting(req.db, 'analyzerPrompt'),
+            fence: ctx.prompt.fence,
+        });
+
+        let ans;
+        try {
+            ans = await ctx.llm.chat(req.db, {
+                messages,
+                profileSetting: 'analyzerProfileId',
+                chatId,
+                params: llmParams(req.db, { json: true }),
+            });
+        } catch (e) {
+            return res.status(502).json({ error: e?.message || 'Analyzer model call failed' });
+        }
+
+        const analysis = parseAnalyzerOutput(ans.content, maxQuestions);
+        const triggerMode = setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles';
+        const rolls = [];
+        const events = [];
+        const spawnedNpcs = [];
+
+        for (const q of analysis.questions) {
+            const r = rollFateQuestion(q, state.chaos, {
+                fateChart: presetData.fateChart,
+                eventTrigger: triggerMode,
+                rng: cryptoRng,
+            });
+            rolls.push(r);
+            if (r.randomEventTriggered && events.length < 2) {
+                const ev = generateRandomEvent(state, presetData, { rng: cryptoRng });
+                events.push(ev);
+                for (const npc of ev.newNpcs || []) spawnedNpcs.push(npc);
+            }
+        }
+
+        const turnData = {
+            justification: analysis.justification,
+            rolls,
+            events,
+            chaos: state.chaos,
+        };
+
+        req.db.transaction(() => {
+            saveTurn(req.db, chatId, msgDigest, turnData, null);
+            if (spawnedNpcs.length) {
+                const cur = readState(req.db, chatId);
+                cur.characters.push(...spawnedNpcs);
+                writeState(req.db, chatId, cur);
+            }
+            if (rolls.length || events.length) {
+                const rollSummary = rolls.map(r => `${r.outcome} (d100=${r.roll})`).join(', ');
+                addLog(req.db, chatId, 'turn', {
+                    rolls,
+                    events,
+                    summary: `${rollSummary}${events.length ? ` + ${events.length} Random Event` : ''}`,
+                });
+                reportChat(req.db, chatId, ['state', 'log']);
+            }
+        })();
+
+        res.json({ turn: { msgDigest, ...turnData }, cached: false });
+    });
+
+    // ---- Manual Ask Fate
+    router.post('/chats/:chatId/fate', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const question = String(req.body?.question || '').trim();
+        if (!question) return res.status(400).json({ error: 'Question is required' });
+        const attach = req.body?.attachToNext !== false;
+        const state = readState(req.db, chatId);
+        const presetData = getPresetData(req.db, state.presetId);
+        const triggerMode = setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles';
+
+        const roll = rollFateQuestion({ question, odds: req.body?.odds || '50/50' }, state.chaos, {
+            fateChart: presetData.fateChart,
+            eventTrigger: triggerMode,
+            rng: cryptoRng,
+        });
+        let event = null;
+        if (roll.randomEventTriggered) {
+            event = generateRandomEvent(state, presetData, { rng: cryptoRng });
+        }
+
+        req.db.transaction(() => {
+            const cur = readState(req.db, chatId);
+            if (event?.newNpcs?.length) cur.characters.push(...event.newNpcs);
+            if (attach) {
+                const p = cur.pending || { rolls: [], events: [], sceneCheck: null };
+                p.rolls.push(roll);
+                if (event) p.events.push(event);
+                cur.pending = p;
+            }
+            writeState(req.db, chatId, cur);
+            addLog(req.db, chatId, 'fate', {
+                roll, event,
+                summary: `${roll.question} [${roll.odds}] -> ${roll.outcome} (d100=${roll.roll} vs ${roll.chance}%)`,
+            });
+            reportChat(req.db, chatId, ['state', 'log']);
+        })();
+
+        res.json({ roll, event });
+    });
+
+    // ---- Manual Random Event
+    router.post('/chats/:chatId/event', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const attach = req.body?.attachToNext !== false;
+        const state = readState(req.db, chatId);
+        const presetData = getPresetData(req.db, state.presetId);
+        const event = generateRandomEvent(state, presetData, { rng: cryptoRng });
+
+        req.db.transaction(() => {
+            const cur = readState(req.db, chatId);
+            if (event.newNpcs?.length) cur.characters.push(...event.newNpcs);
+            if (attach) {
+                const p = cur.pending || { rolls: [], events: [], sceneCheck: null };
+                p.events.push(event);
+                cur.pending = p;
+            }
+            writeState(req.db, chatId, cur);
+            addLog(req.db, chatId, 'event', {
+                event,
+                summary: `${event.focus}: ${event.action} + ${event.subject}`,
+            });
+            reportChat(req.db, chatId, ['state', 'log']);
+        })();
+
+        res.json({ event });
+    });
+
+    // ---- New Scene Check (Mythic 2e: 1d10 vs Chaos -> Expected / Altered / Interrupted)
+    router.post('/chats/:chatId/scene-check', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const attach = req.body?.attachToNext !== false;
+        const state = readState(req.db, chatId);
+        const presetData = getPresetData(req.db, state.presetId);
+        const check = rollSceneCheck(state.chaos, state, presetData, { rng: cryptoRng });
+
+        const nextState = req.db.transaction(() => {
+            const cur = readState(req.db, chatId);
+            cur.sceneNumber = (cur.sceneNumber || 1) + 1;
+            if (check.event?.newNpcs?.length) cur.characters.push(...check.event.newNpcs);
+            if (attach && check.kind !== 'expected') {
+                const p = cur.pending || { rolls: [], events: [], sceneCheck: null };
+                p.sceneCheck = check;
+                if (check.event) p.events.push(check.event);
+                cur.pending = p;
+            }
+            writeState(req.db, chatId, cur);
+            addLog(req.db, chatId, 'scene', {
+                sceneNumber: cur.sceneNumber,
+                check,
+                summary: `Scene #${cur.sceneNumber}: ${check.kind.toUpperCase()} (d10=${check.roll} vs Chaos ${check.chaos})`,
+            });
+            reportChat(req.db, chatId, ['state', 'log']);
+            return cur;
+        })();
+
+        res.json({ check, state: nextState });
+    });
+
+    // ---- Detail / Meaning Roll
+    router.post('/chats/:chatId/meaning', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const state = readState(req.db, chatId);
+        const presetData = getPresetData(req.db, state.presetId);
+        const meaning = rollMeaning(presetData.eventGeneration, cryptoRng);
+        req.db.transaction(() => {
+            addLog(req.db, chatId, 'meaning', {
+                meaning,
+                summary: `Meaning: ${meaning.action} + ${meaning.subject} (${meaning.descriptor})`,
+            });
+            reportChat(req.db, chatId, ['log']);
+        })();
+        res.json({ meaning });
+    });
+
+    // ---- Roll UNE NPC
+    router.post('/chats/:chatId/une', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const state = readState(req.db, chatId);
+        const presetData = getPresetData(req.db, state.presetId);
+        const une = generateUneNpc(presetData.une, { rng: cryptoRng });
+        const name = String(req.body?.name || '').trim() || `${une.modifier} ${une.noun}`;
+        const type = String(req.body?.type || 'NPC').trim();
+        const npc = {
+            id: `npc_${crypto.randomBytes(4).toString('hex')}`,
+            name,
+            type,
+            notes: String(req.body?.notes || '').trim(),
+            une,
+            active: true,
+        };
+        if (req.body?.add !== false) {
+            req.db.transaction(() => {
+                const cur = readState(req.db, chatId);
+                cur.characters.push(npc);
+                writeState(req.db, chatId, cur);
+                addLog(req.db, chatId, 'une', {
+                    npc,
+                    summary: `Rolled UNE NPC: ${npc.name} (${une.motivation_verb} ${une.motivation_noun})`,
+                });
+                reportChat(req.db, chatId, ['state', 'log']);
+            })();
+        }
+        res.json({ npc });
+    });
+
+    // ---- Initialize Scene from Chat History via LLM
+    router.post('/chats/:chatId/init-scene', ctx.requireChat, async (req, res) => {
+        const chatId = req.params.chatId;
+        const state = readState(req.db, chatId);
+        const presetData = getPresetData(req.db, state.presetId);
+        const { text: historyText, chat } = recentHistoryText(req.db, chatId, 16);
+        const messages = buildInitSceneMessages({
+            historyText,
+            charName: chat?.charName,
+            userName: chat?.userName,
+            fence: ctx.prompt.fence,
+        });
+
+        let ans;
+        try {
+            ans = await ctx.llm.chat(req.db, {
+                messages,
+                profileSetting: 'directorProfileId',
+                chatId,
+                params: llmParams(req.db, { json: true }),
+            });
+        } catch (e) {
+            return res.status(502).json({ error: e?.message || 'Scene initializer model call failed' });
+        }
+
+        const obj = extractJson(ans.content);
+        if (!obj) return res.status(502).json({ error: 'Model returned invalid JSON for initial scene' });
+
+        const next = req.db.transaction(() => {
+            const cur = readState(req.db, chatId);
+            cur.enabled = true;
+            if (obj.chaos_rank != null) cur.chaos = clampChaos(obj.chaos_rank);
+            if (typeof obj.scene_summary === 'string') cur.sceneSummary = obj.scene_summary.trim().slice(0, 500);
+            if (Array.isArray(obj.characters)) {
+                cur.characters = obj.characters.slice(0, 20).map(c => ({
+                    id: `npc_${crypto.randomBytes(4).toString('hex')}`,
+                    name: String(c?.name || '').trim().slice(0, 80),
+                    type: String(c?.type || 'NPC').trim().slice(0, 32),
+                    notes: String(c?.notes || '').trim().slice(0, 200),
+                    une: generateUneNpc(presetData.une, { rng: cryptoRng }),
+                    active: true,
+                })).filter(c => c.name);
+            }
+            if (Array.isArray(obj.threads)) {
+                cur.threads = obj.threads.slice(0, 15).map(t => ({
+                    id: `th_${crypto.randomBytes(4).toString('hex')}`,
+                    title: String(typeof t === 'string' ? t : t?.title || '').trim().slice(0, 140),
+                    status: 'active',
+                })).filter(t => t.title);
+            }
+            writeState(req.db, chatId, cur);
+            addLog(req.db, chatId, 'init', {
+                summary: `Initialized Scene #${cur.sceneNumber} (Chaos ${cur.chaos}, ${cur.characters.length} chars, ${cur.threads.length} threads)`,
+            });
+            reportChat(req.db, chatId, ['state', 'log']);
+            return cur;
+        })();
+
+        res.json({ state: next });
+    });
+
+    // ---- Manual Scene Director trigger
+    router.post('/chats/:chatId/director', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const job = ctx.jobs.run(req.db, {
+            key: directorKey(chatId),
+            label: 'Mythic Oracle: updating scene',
+            run: async (j) => {
+                j.progress({ note: 'Reviewing turn and Chaos Factor...' });
+                await runDirectorPass(j.db, chatId, { signal: j.signal });
+            },
+        });
+        res.json({ queued: true, jobId: job.id });
+    });
+
+    // ---- Clear pending manual rolls
+    router.delete('/chats/:chatId/pending', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        req.db.transaction(() => {
+            const cur = readState(req.db, chatId);
+            cur.pending = null;
+            writeState(req.db, chatId, cur);
+            reportChat(req.db, chatId, ['state']);
+        })();
+        res.json({ ok: true });
+    });
+
+    // ---- Time-travel: Oracle state & rolls at a specific message seq
+    router.get('/chats/:chatId/messages/:seq', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const seq = Number.parseInt(req.params.seq, 10);
+        if (!Number.isFinite(seq) || seq < 0) return res.status(400).json({ error: 'Invalid seq' });
+        const snap = req.db.prepare('SELECT seq, state, created_at FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1')
+            .get(chatId, seq);
+        const turn = req.db.prepare('SELECT id, msg_digest, seq, data, created_at FROM x_mythic_oracle_turns WHERE chat_id = ? AND seq = ? ORDER BY id DESC LIMIT 1')
+            .get(chatId, seq);
+        res.json({
+            seq,
+            snapshot: snap ? { seq: snap.seq, at: snap.created_at, state: safeJson(snap.state, null) } : null,
+            turn: turn ? { id: turn.id, seq: turn.seq, ...safeJson(turn.data, {}) } : null,
+        });
+    });
+}

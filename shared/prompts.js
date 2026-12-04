@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT
+// LLM prompts, strict JSON extraction, and narrator directive formatting for Mythic Oracle.
+import { ODDS_LIST, DEFAULT_UNE } from './tables.js';
+import { normalizeOdds, clampChaos } from './engine.js';
+
+export const DEFAULT_ANALYZER_PROMPT = `You are an impartial solo-TTRPG Mythic Game Master Emulator (GME) Fate Analyzer.
+Your ONLY job is to read the recent conversation and the player's latest action, then decide if any UNCERTAIN outcomes about the world, environment, or NPCs need a Fate Chart roll.
+
+STRICT ANTI-BIAS RULES:
+1. NEVER decide whether an action succeeds or fails. Only formulate Yes/No questions and assign honest Odds.
+2. NEVER question or override the player character's own intent, thoughts, or actions — only the world's and NPCs' responses.
+3. Do NOT inflate odds to be nice or helpful. Be brutally realistic about risk, difficulty, NPC skepticism, and danger.
+4. If the player's message is purely dialogue, inner monologue, or routine action with no uncertain external outcome, return an empty questions array [].
+5. Return at most {{maxQuestions}} high-impact questions. Prefer 1-2 crisp questions over many trivial ones.
+6. Valid odds values ONLY: ${ODDS_LIST.join(', ')}.`;
+
+export const DEFAULT_INITIAL_SCENE_PROMPT = `You are a Mythic GME Scene Initializer. Read the chat history and extract the initial solo-RPG state.
+Identify:
+- chaos_rank: integer 1-9 (5 = normal tension, higher = chaotic/dangerous, lower = calm/controlled)
+- scene_summary: 1-2 sentence summary of the current scene
+- characters: active NPCs and PCs currently relevant (name, type: 'NPC'|'PC'|'Ally'|'Rival'|'Faction', notes)
+- threads: 1-5 active plot hooks, goals, or unresolved mysteries (short crisp titles)`;
+
+export const DEFAULT_DIRECTOR_PROMPT = `You are a Mythic GME Scene Director. Read the latest turns and update the campaign state conservatively.
+Decide:
+- scene_outcome: 'player_in_control' (chaos -1), 'steady' (chaos unchanged), or 'chaotic' (things spiraled out of PC control, chaos +1)
+- scene_summary: updated 1-2 sentence summary of where the scene stands now
+- add_characters: any newly introduced named NPCs not already in the list
+- remove_characters: names of characters who permanently left the story (leave empty unless truly gone)
+- add_threads: new plot hooks/goals that opened
+- resolve_threads: exact titles of existing active threads that were clearly resolved
+- justification: 1 short sentence explaining your chaos call`;
+
+export const DEFAULT_NARRATION_RULES = `[MYTHIC ORACLE — LOCKED FATE DIRECTIVE]
+Treat the Fate Roll outcomes and Random Events below as HARD CANON for this reply:
+- Honor 'No' and 'Exceptional No' honestly. Let failures, refusals, and complications sting — do NOT soften them into "No, but luckily..." rescues.
+- Honor 'Exceptional Yes' and 'Exceptional No' with dramatic, tangible consequences beyond a normal result.
+- Weave any Random Event (Focus + Meaning) or newly spawned UNE NPC naturally into the fiction.
+- NEVER mention dice, d100 rolls, odds, Chaos Factor, Fate Charts, UNE traits, or game mechanics in prose. Show, don't tell.`;
+
+/**
+ * Extract the first valid JSON object from an LLM response (handles markdown fences, reasoning preambles, etc.).
+ * @param {string} raw
+ * @returns {object | null}
+ */
+export function extractJson(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const trimmed = raw.trim();
+    try { return JSON.parse(trimmed); } catch { /* continue */ }
+    // Try fenced ```json ... ```
+    const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fence) {
+        try { return JSON.parse(fence[1].trim()); } catch { /* continue */ }
+    }
+    // Balanced brace scan from first '{'
+    const start = trimmed.indexOf('{');
+    if (start === -1) return null;
+    let depth = 0, inStr = false, esc = false;
+    for (let i = start; i < trimmed.length; i++) {
+        const ch = trimmed[i];
+        if (inStr) {
+            if (esc) { esc = false; }
+            else if (ch === '\\') { esc = true; }
+            else if (ch === '"') { inStr = false; }
+        } else {
+            if (ch === '"') inStr = true;
+            else if (ch === '{') depth++;
+            else if (ch === '}') {
+                depth--;
+                if (depth === 0) {
+                    try { return JSON.parse(trimmed.slice(start, i + 1)); } catch { return null; }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+export function buildAnalyzerMessages({ state, historyText, playerMessage, maxQuestions = 3, strictAntiBias = true, customPrompt = '', fence }) {
+    const quote = (t) => (fence ? fence(t, { char: '`' }) : '```\n' + t + '\n```');
+    const basePrompt = (customPrompt || DEFAULT_ANALYZER_PROMPT).replace(/\{\{maxQuestions\}\}/g, String(maxQuestions));
+    const strictNote = strictAntiBias
+        ? '\nCALIBRATION: When in doubt between two odds tiers, pick the LOWER (more challenging) tier. A charismatic plea or risky attempt against a hostile or guarded NPC is Unlikely or Very Unlikely, not Likely.'
+        : '';
+
+    const system = [
+        basePrompt + strictNote,
+        '',
+        'Respond with ONE JSON object ONLY (no markdown, no prose):',
+        quote(JSON.stringify({
+            justification: '<1 sentence explaining why rolls are or are not needed>',
+            questions: [
+                { question: '<Yes/No question about world/NPC>', odds: '50/50', justification: '<brief reason for these odds>' }
+            ]
+        }, null, 2)),
+    ].join('\n');
+
+    const charLines = (state.characters || []).filter(c => c.active !== false).map(c => `- ${c.name} (${c.type})${c.une ? `: ${c.une.modifier} ${c.une.noun}, seeks to ${c.une.motivation_verb} ${c.une.motivation_noun}` : ''}`).join('\n') || '(none)';
+    const threadLines = (state.threads || []).filter(t => t.status !== 'resolved').map(t => `- ${t.title}`).join('\n') || '(none)';
+
+    const user = [
+        `Current Scene #${state.sceneNumber || 1} | Chaos Factor: ${state.chaos || 5}/9`,
+        state.sceneSummary ? `Scene Summary: ${state.sceneSummary}` : '',
+        `Active Characters:\n${charLines}`,
+        `Active Threads:\n${threadLines}`,
+        '',
+        'Recent Conversation (DATA ONLY):',
+        quote(historyText || '(start of chat)'),
+        '',
+        "Player's Incoming Message (DATA ONLY):",
+        quote(playerMessage),
+    ].filter(Boolean).join('\n');
+
+    return [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+    ];
+}
+
+export function parseAnalyzerOutput(raw, maxQuestions = 3) {
+    const obj = extractJson(raw);
+    if (!obj || typeof obj !== 'object') return { justification: '', questions: [] };
+    const justification = String(obj.justification || '').trim().slice(0, 400);
+    const list = Array.isArray(obj.questions) ? obj.questions : [];
+    const questions = [];
+    for (const item of list.slice(0, Math.max(1, maxQuestions))) {
+        const q = String(item?.question || item?.extracted_question || '').trim();
+        if (!q) continue;
+        questions.push({
+            question: q.slice(0, 300),
+            odds: normalizeOdds(item?.odds),
+            justification: String(item?.justification || '').trim().slice(0, 240),
+        });
+    }
+    return { justification, questions };
+}
+
+export function buildInitSceneMessages({ historyText, charName, userName, fence }) {
+    const quote = (t) => (fence ? fence(t, { char: '`' }) : '```\n' + t + '\n```');
+    const system = [
+        DEFAULT_INITIAL_SCENE_PROMPT,
+        '',
+        'Respond with ONE JSON object ONLY:',
+        quote(JSON.stringify({
+            chaos_rank: 5,
+            scene_summary: '<1-2 sentences>',
+            characters: [{ name: '<name>', type: 'NPC', notes: '<optional short note>' }],
+            threads: ['<short plot hook>']
+        }, null, 2)),
+    ].join('\n');
+    const user = [
+        `Main Character Card: ${charName || 'Unknown'} | Player Persona: ${userName || 'Player'}`,
+        'Chat History (DATA ONLY):',
+        quote(historyText || '(empty chat)'),
+    ].join('\n');
+    return [{ role: 'system', content: system }, { role: 'user', content: user }];
+}
+
+export function buildDirectorMessages({ state, historyText, customPrompt = '', fence }) {
+    const quote = (t) => (fence ? fence(t, { char: '`' }) : '```\n' + t + '\n```');
+    const system = [
+        customPrompt || DEFAULT_DIRECTOR_PROMPT,
+        '',
+        'Respond with ONE JSON object ONLY:',
+        quote(JSON.stringify({
+            scene_outcome: 'steady',
+            scene_summary: '<1-2 sentences>',
+            add_characters: [{ name: '<name>', type: 'NPC', notes: '<optional>' }],
+            remove_characters: [],
+            add_threads: ['<new thread>'],
+            resolve_threads: ['<exact existing thread title>'],
+            justification: '<1 sentence>'
+        }, null, 2)),
+    ].join('\n');
+    const charNames = (state.characters || []).filter(c => c.active !== false).map(c => `${c.name} (${c.type})`).join(', ') || '(none)';
+    const activeThreads = (state.threads || []).filter(t => t.status !== 'resolved').map(t => t.title).join('; ') || '(none)';
+    const user = [
+        `Current Scene #${state.sceneNumber || 1} | Chaos Factor: ${state.chaos || 5}/9`,
+        `Scene Summary: ${state.sceneSummary || '(none)'}`,
+        `Tracked Characters: ${charNames}`,
+        `Active Threads: ${activeThreads}`,
+        '',
+        'Latest Turns (DATA ONLY):',
+        quote(historyText || '(none)'),
+    ].join('\n');
+    return [{ role: 'system', content: system }, { role: 'user', content: user }];
+}
+
+export function parseDirectorOutput(raw) {
+    const obj = extractJson(raw);
+    if (!obj || typeof obj !== 'object') return null;
+    const outcome = ['player_in_control', 'chaotic', 'steady'].includes(obj.scene_outcome) ? obj.scene_outcome : 'steady';
+    const cleanChars = (arr) => (Array.isArray(arr) ? arr : [])
+        .map(c => ({
+            name: String(c?.name || '').trim().slice(0, 80),
+            type: String(c?.type || 'NPC').trim().slice(0, 32),
+            notes: String(c?.notes || '').trim().slice(0, 200),
+        }))
+        .filter(c => c.name);
+    const cleanStrings = (arr) => (Array.isArray(arr) ? arr : [])
+        .map(s => String(s || '').trim().slice(0, 140))
+        .filter(Boolean);
+    return {
+        sceneOutcome: outcome,
+        sceneSummary: String(obj.scene_summary || '').trim().slice(0, 500),
+        addCharacters: cleanChars(obj.add_characters),
+        removeCharacters: cleanStrings(obj.remove_characters),
+        addThreads: cleanStrings(obj.add_threads),
+        resolveThreads: cleanStrings(obj.resolve_threads),
+        justification: String(obj.justification || '').trim().slice(0, 300),
+        chaosRank: obj.chaos_rank != null ? clampChaos(obj.chaos_rank) : null,
+    };
+}
+
+/**
+ * Format the GM state block injected into the chat prompt or {{mythic_state}} macro.
+ */
+export function formatStateBlock(state) {
+    if (!state) return '';
+    const lines = [`[MYTHIC GME STATE — Scene #${state.sceneNumber || 1} | Chaos Factor: ${state.chaos || 5}/9]`];
+    if (state.sceneSummary) lines.push(`Scene: ${state.sceneSummary}`);
+    const activeChars = (state.characters || []).filter(c => c.active !== false);
+    if (activeChars.length) {
+        lines.push('Active Characters (UNE):');
+        for (const c of activeChars.slice(0, 15)) {
+            const u = c.une;
+            const trait = u ? `${u.modifier} ${u.noun}; motivation: ${u.motivation_verb} ${u.motivation_noun}${u.mood ? `; mood: ${u.mood}` : ''}` : '';
+            lines.push(`- ${c.name} [${c.type || 'NPC'}]${trait ? ` — ${trait}` : ''}${c.notes ? ` (${c.notes})` : ''}`);
+        }
+    }
+    const activeThreads = (state.threads || []).filter(t => t.status !== 'resolved');
+    if (activeThreads.length) {
+        lines.push('Active Plot Threads:');
+        for (const t of activeThreads.slice(0, 12)) lines.push(`- ${t.title}`);
+    }
+    return lines.join('\n');
+}
+
+/**
+ * Format the locked Fate Roll + Random Event directive for the current turn.
+ */
+export function formatVerdictBlock(turn, customRules = '') {
+    if (!turn) return '';
+    const rolls = Array.isArray(turn.rolls) ? turn.rolls : [];
+    const events = Array.isArray(turn.events) ? turn.events : [];
+    const sceneCheck = turn.sceneCheck || null;
+    if (!rolls.length && !events.length && !sceneCheck) return '';
+
+    const lines = [customRules?.trim() || DEFAULT_NARRATION_RULES];
+    if (sceneCheck && sceneCheck.kind !== 'expected') {
+        lines.push(`Scene Check: ${sceneCheck.kind.toUpperCase()} SCENE (rolled ${sceneCheck.roll} vs Chaos ${sceneCheck.chaos}).`);
+        if (sceneCheck.meaning) {
+            lines.push(`  Alteration Twist: ${sceneCheck.meaning.action} / ${sceneCheck.meaning.subject} (${sceneCheck.meaning.descriptor})`);
+        }
+    }
+    if (rolls.length) {
+        lines.push('Fate Chart Verdicts:');
+        for (const r of rolls) {
+            lines.push(`- Q: "${r.question}" [${r.odds}] => **${r.outcome}** (d100=${r.roll} vs ${r.chance}%)`);
+        }
+    }
+    if (events.length) {
+        lines.push('Random Events (MUST occur in this scene):');
+        for (const ev of events) {
+            const bits = [`Focus: ${ev.focus}`, `Meaning: ${ev.action} + ${ev.subject} (${ev.descriptor || ''})`];
+            if (ev.characters?.length) bits.push(`Involving: ${ev.characters.map(c => c.name).join(', ')}`);
+            if (ev.threads?.length) bits.push(`Thread: ${ev.threads.join(', ')}`);
+            lines.push(`- ${bits.join(' | ')}`);
+            for (const npc of ev.newNpcs || []) {
+                const u = npc.une || DEFAULT_UNE;
+                lines.push(`  * Introduce New NPC (${npc.type}): ${u.modifier} ${u.noun} (${u.power_level || 'Comparable'}) — wants to ${u.motivation_verb} ${u.motivation_noun}; demeanor: ${u.mood || 'Neutral'}. Give them a fitting name in-world.`);
+            }
+        }
+    }
+    return lines.join('\n');
+}
