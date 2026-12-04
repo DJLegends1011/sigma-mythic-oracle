@@ -122,6 +122,23 @@ test('NPC tab routes: reroll tags rolled; describe writes a profile from the sto
     assert.equal((await h.invoke('post', '/chats/c1/une', { name: 'Stranger' })).body.npc.profileSource, 'rolled');
 });
 
+test('a custom Director prompt still carries the known/stranger rules; page-sent characters are capped', async () => {
+    const { buildDirectorMessages } = await import('../shared/prompts.js');
+    const sys = buildDirectorMessages({ state: {}, historyText: '', customPrompt: 'House rules only.' })[0].content;
+    assert.match(sys, /^House rules only\.\nFor every character in add_characters also decide/);
+    assert.match(sys, /never invent against canon/);
+
+    const h = makeHarness();
+    await seedChat(h);
+    const r = await h.invoke('patch', '/chats/c1', { characters: [{ id: 'a', name: 'N'.repeat(500), notes: 'x'.repeat(5000), une: { modifier: 'm'.repeat(500) }, profileSource: 'bogus', active: true }] });
+    const c = r.body.state.characters[0];
+    assert.equal(c.name.length, 80);
+    assert.equal(c.notes.length, 200);
+    assert.equal(c.une.modifier.length, 80);
+    assert.equal(c.profileSource, undefined);
+    assert.equal(c.active, true);
+});
+
 test('Random Event new NPCs are tagged rolled', () => {
     const preset = getBuiltinPreset('classic').data;
     const focuses = [{ min: 1, max: 100, focus: 'Introduce a new NPC', action: 'new_npc' }];

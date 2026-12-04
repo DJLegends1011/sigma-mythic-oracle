@@ -3,6 +3,12 @@
 import { ODDS_LIST, DEFAULT_UNE } from './tables.js';
 import { normalizeOdds, clampChaos } from './engine.js';
 
+// Known vs stranger rules for character lists; kept separate so a custom Director prompt still gets them
+const KNOWN_RULES = (field) => `For every character in ${field} also decide:
+  - known: true when the character is ESTABLISHED: the main character card, a well-known character from existing fiction, or someone the story has already given a personality. false for a stranger the story has not characterized yet (a guard, a passer-by, a new face).
+  - profile (ONLY when known is true): describe them as they are established, never invent against canon: { modifier: one adjective, noun: their role or archetype, power_level: relative to the player character (Much Weaker | Slightly Weaker | Comparable | Slightly Stronger | Much Stronger), motivation_verb, motivation_noun: what they want right now, mood: their demeanor toward the player, discussion_focus: what they steer talk toward }.
+  - For strangers leave profile out: dice will roll a UNE profile for them.`;
+
 export const DEFAULT_ANALYZER_PROMPT = `You are an impartial solo-TTRPG Mythic Game Master Emulator (GME) Fate Analyzer.
 Your ONLY job is to read the recent conversation and the player's latest action, then decide if any UNCERTAIN outcomes about the world, environment, or NPCs need a Fate Chart roll.
 
@@ -20,20 +26,14 @@ Identify:
 - scene_summary: 1-2 sentence summary of the current scene
 - characters: active NPCs and PCs currently relevant (name, type: 'NPC'|'PC'|'Ally'|'Rival'|'Faction', notes)
 - threads: 1-5 active plot hooks, goals, or unresolved mysteries (short crisp titles)
-For every character in characters also decide:
-  - known: true when the character is ESTABLISHED: the main character card, a well-known character from existing fiction, or someone the story has already given a personality. false for a stranger the story has not characterized yet (a guard, a passer-by, a new face).
-  - profile (ONLY when known is true): describe them as they are established, never invent against canon: { modifier: one adjective, noun: their role or archetype, power_level: relative to the player character (Much Weaker | Slightly Weaker | Comparable | Slightly Stronger | Much Stronger), motivation_verb, motivation_noun: what they want right now, mood: their demeanor toward the player, discussion_focus: what they steer talk toward }.
-  - For strangers leave profile out: dice will roll a UNE profile for them.`;
+${KNOWN_RULES('characters')}`;
 
 export const DEFAULT_DIRECTOR_PROMPT = `You are a Mythic GME Scene Director. Read the latest turns and update the campaign state conservatively.
 Decide:
 - scene_outcome: 'player_in_control' (chaos -1), 'steady' (chaos unchanged), or 'chaotic' (things spiraled out of PC control, chaos +1)
 - scene_summary: updated 1-2 sentence summary of where the scene stands now
 - add_characters: any newly introduced named NPCs not already in the list
-For every character in add_characters also decide:
-  - known: true when the character is ESTABLISHED: the main character card, a well-known character from existing fiction, or someone the story has already given a personality. false for a stranger the story has not characterized yet (a guard, a passer-by, a new face).
-  - profile (ONLY when known is true): describe them as they are established, never invent against canon: { modifier: one adjective, noun: their role or archetype, power_level: relative to the player character (Much Weaker | Slightly Weaker | Comparable | Slightly Stronger | Much Stronger), motivation_verb, motivation_noun: what they want right now, mood: their demeanor toward the player, discussion_focus: what they steer talk toward }.
-  - For strangers leave profile out: dice will roll a UNE profile for them.
+${KNOWN_RULES('add_characters')}
 - remove_characters: names of characters who permanently left the story (leave empty unless truly gone)
 - add_threads: new plot hooks/goals that opened
 - resolve_threads: exact titles of existing active threads that were clearly resolved
@@ -170,7 +170,7 @@ export function buildInitSceneMessages({ historyText, charName, userName, fence 
 export function buildDirectorMessages({ state, historyText, customPrompt = '', fence, charName = '', userName = '' }) {
     const quote = (t) => (fence ? fence(t, { char: '`' }) : '```\n' + t + '\n```');
     const system = [
-        customPrompt || DEFAULT_DIRECTOR_PROMPT,
+        customPrompt ? `${customPrompt}\n${KNOWN_RULES('add_characters')}` : DEFAULT_DIRECTOR_PROMPT,
         '',
         'Respond with ONE JSON object ONLY:',
         quote(JSON.stringify({

@@ -294,7 +294,7 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
                         <span class="mo-npc-name">${esc(c.name)} <span class="mo-pill">${esc(c.type || 'NPC')}</span> ${sourceTag}</span>
                         <div class="mo-npc-actions">
                             <button type="button" class="cl-cwin-btn-text" data-mo-npc-describe="${idx}" title="Describe from the story (model)"><i class="fa-solid fa-book-open-reader" aria-hidden="true"></i></button>
-                            <button type="button" class="cl-cwin-btn-text" data-mo-npc-reroll="${idx}" title="Roll UNE traits"><i class="fa-solid fa-dice" aria-hidden="true"></i></button>
+                            <button type="button" class="cl-cwin-btn-text" data-mo-npc-reroll="${idx}" title="Roll UNE traits"><i class="fa-solid fa-dice-d6" aria-hidden="true"></i></button>
                             <button type="button" class="cl-cwin-btn-text" data-mo-npc-toggle="${idx}" title="Toggle active"><i class="fa-solid ${c.active === false ? 'fa-eye-slash' : 'fa-eye'}" aria-hidden="true"></i></button>
                             <button type="button" class="cl-cwin-btn-text" data-mo-npc-promote="${idx}" title="Promote to Lorebook Entry"><i class="fa-solid fa-book-bookmark" aria-hidden="true"></i></button>
                             <button type="button" class="cl-cwin-btn-text" data-mo-npc-compose="${idx}" title="Mention in composer"><i class="fa-solid fa-comment-dots" aria-hidden="true"></i></button>

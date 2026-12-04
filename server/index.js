@@ -543,6 +543,21 @@ export function register(router, ctx) {
     // ---- Background Scene Director Job
     const directorKey = (chatId) => `director:${chatId}`;
 
+    // Characters the page sends back (NPC tab edits) keep their shape but every string that reaches a prompt is capped
+    const capStr = (v, n) => String(v ?? '').slice(0, n);
+    function boundCharacter(c) {
+        const une = c.une && typeof c.une === 'object'
+            ? Object.fromEntries(Object.entries(c.une).slice(0, 12).map(([k, v]) => [capStr(k, 40), capStr(v, 80)]))
+            : undefined;
+        const { profileSource, ...rest } = c;
+        return {
+            ...rest,
+            id: capStr(c.id, 40), name: capStr(c.name, 80), type: capStr(c.type || 'NPC', 32), notes: capStr(c.notes, 200),
+            ...(une ? { une } : {}),
+            ...(profileSource === 'written' || profileSource === 'rolled' ? { profileSource } : {}),
+        };
+    }
+
     // Established characters keep the profile the model wrote from the story; strangers get UNE dice
     // (UNE is for the game "stuck on who?"; its Rule of Negative Inference drops rolled terms that clash).
     function profileFor(c, presetData) {
@@ -1036,7 +1051,7 @@ export function register(router, ctx) {
             if (b.chaos !== undefined) cur.chaos = clampChaos(b.chaos);
             if (b.sceneNumber !== undefined) cur.sceneNumber = Math.max(1, Math.round(Number(b.sceneNumber) || 1));
             if (typeof b.sceneSummary === 'string') cur.sceneSummary = b.sceneSummary.slice(0, 1000);
-            if (Array.isArray(b.characters)) cur.characters = b.characters.slice(0, 100);
+            if (Array.isArray(b.characters)) cur.characters = b.characters.slice(0, 100).filter(c => c && typeof c === 'object').map(boundCharacter);
             if (Array.isArray(b.threads)) cur.threads = b.threads.slice(0, 100);
             writeState(req.db, chatId, cur);
             reportChat(req.db, chatId, ['state']);
