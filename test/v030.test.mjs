@@ -82,6 +82,65 @@ test('swipe sync works on a chat\'s first reply, where no earlier message has a 
     assert.notEqual(at.body.snapshot, null);
 });
 
+test('a Director pass never applies twice to a reply: queued-behind pass after swipe-back, and in-flight pass after away-and-back', async () => {
+    const h = makeHarness();
+    await seedChat(h, { chaos: 5 });
+    addMsg(h, 1, true, 'I pick the lock.');
+    h.setLlmReply(director('chaotic'));
+    addMsg(h, 2, false, 'Reply A');
+    await lastJob(h);
+    assert.equal(await chaosOf(h), 6, 'A directed once: 5 -> 6');
+
+    // (b) B's pass is queued behind another job; the reader swipes back to A before it starts
+    setText(h, 2, 'Reply B');
+    h.holdJobs();
+    await h.invoke('post', '/chats/c1/swipe-sync', { seq: 2 });
+    assert.equal(await chaosOf(h), 5, 'B starts from the baseline');
+    setText(h, 2, 'Reply A');
+    await h.invoke('post', '/chats/c1/swipe-sync', { seq: 2 });
+    assert.equal(await chaosOf(h), 6, 'A restored');
+    h.releaseJobs();
+    await Promise.all(h.jobs.map(j => j.promise));
+    assert.equal(await chaosOf(h), 6, 'the queued pass now reads A, which is already directed: no second +1');
+
+    // (a) a pass for a fresh reply C is in flight; the reader swipes to A and back to C meanwhile
+    setText(h, 2, 'Reply C');
+    let swipedDuringCall = false;
+    h.setLlmReply(async () => {
+        if (swipedDuringCall) return director('chaotic');
+        swipedDuringCall = true;
+        setText(h, 2, 'Reply A');
+        await h.invoke('post', '/chats/c1/swipe-sync', { seq: 2 });
+        setText(h, 2, 'Reply C');
+        await h.invoke('post', '/chats/c1/swipe-sync', { seq: 2 });
+        return director('chaotic');
+    });
+    await h.invoke('post', '/chats/c1/swipe-sync', { seq: 2 });
+    await Promise.all(h.jobs.map(j => j.promise));
+    await Promise.all(h.jobs.map(j => j.promise));
+    assert.equal(await chaosOf(h), 6, 'C applied exactly once from its baseline of 5');
+
+    // Update Scene (force) still re-runs on a directed reply
+    h.setLlmReply(director('chaotic'));
+    await h.invoke('post', '/chats/c1/director', {});
+    await lastJob(h);
+    assert.equal(await chaosOf(h), 7);
+});
+
+test('snapshots per message are capped; the baseline row survives', async () => {
+    const h = makeHarness();
+    await seedChat(h);
+    h.settings.autoSceneUpdate = false;
+    addMsg(h, 1, false, 'Alt 0');
+    for (let i = 1; i <= 20; i++) {
+        setText(h, 1, `Alt ${i}`);
+        await h.invoke('post', '/chats/c1/swipe-sync', { seq: 1 });
+    }
+    const rows = h.db.prepare("SELECT digest FROM x_mythic_oracle_snapshots WHERE chat_id = 'c1' AND seq = 1").all().map(r => r.digest);
+    assert.equal(rows.filter(d => d !== '@before').length, 12);
+    assert.ok(rows.includes('@before'));
+});
+
 test('Director pass that read a reply the reader swiped away from does not write over the live state', async () => {
     const h = makeHarness();
     await seedChat(h, { chaos: 5 });

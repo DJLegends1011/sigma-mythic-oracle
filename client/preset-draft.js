@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// DOM-free helpers behind the Atlas Preset Editor (unit-tested in test/preset-draft.test.mjs).
+// DOM-free helpers behind the Atlas Preset Editor (unit-tested in test/v030.test.mjs).
 import { ODDS_LIST } from './constants.js';
 
 export const LIST_FIELDS = Object.freeze([

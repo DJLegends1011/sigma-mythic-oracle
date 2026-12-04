@@ -39,6 +39,8 @@ export function makeHarness({ llmReply = '{}' } = {}) {
     const worldEntries = [];
     const eventListeners = [];
     const jobs = [];
+    // holdJobs() parks new jobs until releaseJobs(), like Sigma's lane queuing a job behind a running one
+    let hold = null;
     const reports = [];
     const settings = {
         enabledByDefault: false,
@@ -127,7 +129,8 @@ export function makeHarness({ llmReply = '{}' } = {}) {
             run: (d, spec) => {
                 const job = { id: jobs.length + 1, key: spec.key, status: 'queued', promise: null };
                 jobs.push(job);
-                job.promise = Promise.resolve().then(async () => {
+                const gate = hold?.promise;
+                job.promise = Promise.resolve(gate).then(async () => {
                     job.status = 'running';
                     await spec.run({ db: d, user: 'default', signal: new AbortController().signal, progress: () => {} });
                     job.status = 'done';
@@ -174,6 +177,8 @@ export function makeHarness({ llmReply = '{}' } = {}) {
     return {
         db, invoke, blocks, macros, sources, pipelines, queryDoors, worldEntries, eventListeners, jobs, reports, settings,
         setLlmReply: (fn) => { llmReplyFn = typeof fn === 'function' ? fn : () => fn; },
+        holdJobs: () => { let release; hold = { promise: new Promise(r => { release = r; }), release }; },
+        releaseJobs: () => { const h = hold; hold = null; h?.release(); },
         getLlmCalls: () => llmCalls,
     };
 }

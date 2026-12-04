@@ -22,6 +22,8 @@ const MAX_QUESTION = 300;
 const MAX_LORE_TEXT = 600;
 // Snapshot key holding the campaign as it stood before the reply at that seq (the start of every alternate)
 const BEFORE_REPLY = '@before';
+// Alternates of one message whose campaign snapshot is kept (older swipes fall back to the baseline + a new Director pass)
+const SNAPSHOTS_PER_SEQ = 12;
 const PLACEMENTS = ['pre_history', 'post_history', 'at_depth', 'none'];
 const ROLES = ['system', 'user', 'assistant'];
 const EFFORTS = ['low', 'medium', 'high'];
@@ -298,6 +300,10 @@ export function register(router, ctx) {
         };
         db.prepare('INSERT OR REPLACE INTO x_mythic_oracle_snapshots (chat_id, seq, digest, state, created_at) VALUES (?, ?, ?, ?, ?)')
             .run(chatId, seq, digest, JSON.stringify(slim), Date.now());
+        // Keep the newest SNAPSHOTS_PER_SEQ alternates of a message (its baseline row always stays)
+        db.prepare(`DELETE FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq = ? AND digest != ? AND digest NOT IN (
+            SELECT digest FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq = ? AND digest != ? ORDER BY created_at DESC LIMIT ?)`)
+            .run(chatId, seq, BEFORE_REPLY, chatId, seq, BEFORE_REPLY, SNAPSHOTS_PER_SEQ);
     }
 
     function snapshotFor(db, chatId, seq, digest) {
@@ -542,13 +548,20 @@ export function register(router, ctx) {
     const directorKey = (chatId) => `director:${chatId}`;
     const isWorking = (db, chatId) => ctx.jobs.list(db).some(j => j.key === directorKey(chatId) && (j.status === 'queued' || j.status === 'running'));
 
-    async function runDirectorPass(db, chatId, { signal } = {}) {
+    // A reply's own snapshot says the Director already read it (set when a pass writes, restored by a swipe back)
+    const alreadyDirected = (db, chatId, seq, digest) => snapshotFor(db, chatId, seq, digest)?.directed === true;
+
+    // force: the reader asked for it (Update Scene); otherwise a reply the Director already read is skipped, so a
+    // pass queued or running while the reader swiped away and back never applies twice
+    async function runDirectorPass(db, chatId, { signal, force = false } = {}) {
         const state = readState(db, chatId);
         if (!state.enabled) return;
         const presetData = getPresetData(db, state.presetId);
         const { text: historyText, chat } = recentHistoryText(db, chatId, clampInt(setting(db, 'historyTurns'), 4, 30, 10));
         if (!chat || !chat.history.length) return;
         const lastEntry = chat.history[chat.history.length - 1];
+        const startDigest = digestOf(shownText(lastEntry.msg));
+        if (!force && alreadyDirected(db, chatId, lastEntry.seq, startDigest)) return;
 
         const messages = buildDirectorMessages({
             state,
@@ -576,6 +589,8 @@ export function register(router, ctx) {
             const nowHistory = ctx.prompt.read(db, chatId)?.history || [];
             const nowLast = nowHistory[nowHistory.length - 1];
             if (!nowLast || nowLast.seq !== lastEntry.seq || digestOf(shownText(nowLast.msg)) !== lastDigest) return;
+            // Swiped away and back while the model thought: the restored state already carries this reply's pass
+            if (!force && alreadyDirected(db, chatId, lastEntry.seq, lastDigest)) return;
             const cur = readState(db, chatId);
             const oldChaos = cur.chaos;
             if (parsed.sceneOutcome === 'chaotic') cur.chaos = clampChaos(cur.chaos + 1);
@@ -637,13 +652,13 @@ export function register(router, ctx) {
 
     // Watch library writes: branch cloning, chat delete rollup, message seq linking & auto Scene Director
     const directorWanted = (db) => setting(db, 'autoSceneUpdate') !== false;
-    function queueDirector(db, chatId) {
+    function queueDirector(db, chatId, { force = false } = {}) {
         return ctx.jobs.run(db, {
             key: directorKey(chatId),
             label: 'Mythic Oracle: updating scene',
             run: async (job) => {
                 job.progress({ note: 'Reviewing turn and Chaos Factor...' });
-                await runDirectorPass(job.db, chatId, { signal: job.signal });
+                await runDirectorPass(job.db, chatId, { signal: job.signal, force });
             },
         });
     }
@@ -1327,7 +1342,7 @@ export function register(router, ctx) {
     // ---- Manual Scene Director trigger
     router.post('/chats/:chatId/director', ctx.requireChat, (req, res) => {
         const chatId = req.params.chatId;
-        const job = queueDirector(req.db, chatId);
+        const job = queueDirector(req.db, chatId, { force: true });
         res.json({ queued: true, jobId: job?.id ?? null });
     });
 
