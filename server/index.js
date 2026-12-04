@@ -97,6 +97,10 @@ export const migrations = [
         total_npcs INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
     );`,
+    // Migration 3: indexes required by Sigma ext-query proveDoor (no table scans)
+    `CREATE INDEX x_mythic_oracle_char_summary_chaos ON x_mythic_oracle_char_summary(max_chaos);
+    CREATE INDEX x_mythic_oracle_char_summary_campaigns ON x_mythic_oracle_char_summary(active_campaigns);
+    CREATE INDEX x_mythic_oracle_char_summary_npcs ON x_mythic_oracle_char_summary(total_npcs);`,
 ];
 
 export function register(router, ctx) {

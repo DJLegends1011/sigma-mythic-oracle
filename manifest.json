@@ -4,7 +4,7 @@
     "version": "0.2.0",
     "author": "DJLegends",
     "description": "Solo-TTRPG Game Master Emulator (Mythic GME 2e + UNE): real d100 Fate Chart rolls, Chaos Factor 1-9, Random Events, Scene Checks, and UNE NPC generation wired directly into Sigma's prompt and assistant.",
-    "requires": { "api": ">=2.12" },
+    "requires": { "api": "2.12" },
     "client": "client/index.js",
     "style": "client/style.css",
     "server": "server/index.js",
