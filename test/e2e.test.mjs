@@ -80,6 +80,19 @@ test('mythic-oracle: real headless Sigma server + client host e2e', async () => 
         const promptText = JSON.stringify(promptRes.body);
         assert.match(promptText, /MYTHIC|Chaos Factor/i, 'real Sigma prompt should include Mythic Oracle block');
 
+        // 6b. Append a real assistant reply via Sigma's chats-store while pending fate roll is set (exercises real Sigma events.on listener + db.transaction)
+        const sigmaRoot = path.resolve(path.dirname(kitPath), '..', '..');
+        const { appendChatMessage } = await import(pathToFileURL(path.join(sigmaRoot, 'server/db/chats-store.js')).href);
+        appendChatMessage(sigma.db(), chatId, {
+            is_user: false,
+            name: 'Aurelia',
+            mes: 'The brass lock clicks open with a hiss of steam.',
+        });
+        await new Promise((r) => setTimeout(r, 100));
+        const afterReply = await ext(`/chats/${chatId}`);
+        assert.equal(afterReply.status, 200);
+        assert.equal(afterReply.body.state.pending, null, 'pending rolls should clear after assistant reply via real events.on listener');
+
         // 7. Check Library query projection & Atlas & character campaigns
         const charsRes = await sigma.session.api('/characters');
         assert.equal(charsRes.status, 200, `GET /characters failed: ${JSON.stringify(charsRes.body)}`);

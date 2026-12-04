@@ -587,7 +587,9 @@ export function register(router, ctx) {
                 continue;
             }
             if (rec.entity === 'chat' && rec.op === 'deleted' && rec.charId) {
-                refreshCharSummary(db, rec.charId);
+                db.transaction(() => {
+                    refreshCharSummary(db, rec.charId);
+                })();
                 continue;
             }
             if (rec.entity !== 'message' || rec.op !== 'created' || !rec.chatId) continue;
@@ -601,24 +603,26 @@ export function register(router, ctx) {
             if (!chat) continue;
             let sawAssistantReply = false;
 
-            for (const seq of seqs) {
-                const entry = chat.history.find(h => h.seq === seq);
-                if (!entry) continue;
-                const digest = digestOf(shownText(entry.msg));
-                if (entry.msg.is_user) {
-                    db.prepare('UPDATE x_mythic_oracle_turns SET seq = ? WHERE chat_id = ? AND msg_digest = ? AND seq IS NULL')
-                        .run(seq, chatId, digest);
-                    saveSnapshot(db, chatId, seq, digest, state);
-                } else {
-                    sawAssistantReply = true;
-                    if (state.pending) {
-                        state.pending = null;
-                        writeState(db, chatId, state);
-                        reportChat(db, chatId, ['state']);
+            db.transaction(() => {
+                for (const seq of seqs) {
+                    const entry = chat.history.find(h => h.seq === seq);
+                    if (!entry) continue;
+                    const digest = digestOf(shownText(entry.msg));
+                    if (entry.msg.is_user) {
+                        db.prepare('UPDATE x_mythic_oracle_turns SET seq = ? WHERE chat_id = ? AND msg_digest = ? AND seq IS NULL')
+                            .run(seq, chatId, digest);
+                        saveSnapshot(db, chatId, seq, digest, state);
+                    } else {
+                        sawAssistantReply = true;
+                        if (state.pending) {
+                            state.pending = null;
+                            writeState(db, chatId, state);
+                            reportChat(db, chatId, ['state']);
+                        }
+                        saveSnapshot(db, chatId, seq, digest, state);
                     }
-                    saveSnapshot(db, chatId, seq, digest, state);
                 }
-            }
+            })();
 
             if (sawAssistantReply && setting(db, 'autoSceneUpdate') !== false) {
                 ctx.jobs.run(db, {

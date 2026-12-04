@@ -118,7 +118,10 @@ function makeHarness({ llmReply = '{}' } = {}) {
         macros: { add: (name, fn) => { macros.set(name, fn); return () => macros.delete(name); } },
         assistant: { addSource: (spec) => { sources.set(spec.id, spec); return () => sources.delete(spec.id); } },
         events: { on: (fn) => { eventListeners.push(fn); return () => {}; } },
-        report: (_d, rec) => reports.push(rec),
+        report: (d, rec) => {
+            if (!d.inTransaction) throw new Error('ctx.report must be called inside db.transaction()');
+            reports.push(rec);
+        },
         jobs: {
             list: () => jobs,
             run: (d, spec) => {
@@ -301,7 +304,9 @@ test('Full Mythic Oracle v0.2.0 server lifecycle: state, fate, analyze cache, qu
     assert.equal(snap2.length, 0);
 
     h.db.prepare('DELETE FROM chats WHERE id = ?').run('c1');
+    h.eventListeners[0]([{ entity: 'chat', op: 'deleted', ids: ['c1'], charId: 'char1' }], { db: h.db });
     assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM x_mythic_oracle_chats').get().n, 0);
     assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM x_mythic_oracle_turns').get().n, 0);
     assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM x_mythic_oracle_log').get().n, 0);
+    assert.equal(h.db.prepare('SELECT active_campaigns FROM x_mythic_oracle_char_summary WHERE char_id = ?').get('char1')?.active_campaigns ?? 0, 0);
 });
