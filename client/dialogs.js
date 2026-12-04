@@ -43,6 +43,14 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
     const esc = (v) => CoreAPI.escapeHtml(String(v ?? ''));
     const call = ctx.server.call;
 
+    // ctx.ui.dialog reuses its body across opens: draw into a fresh child each time (sigma-ext-ui, host-reused panes)
+    function openFresh(dlg, opts) {
+        const body = dlg.open(opts);
+        const root = document.createElement('div');
+        body.replaceChildren(root);
+        return root;
+    }
+
     // ---- 1. Quick Fate Dialog
     const fateDlg = ctx.ui.dialog({
         id: 'quick-fate',
@@ -54,7 +62,7 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
     function openQuickFate(chatId, opts = {}) {
         if (!chatId) { CoreAPI.showToast('Open a chat first to roll on the Fate Chart.', 'warning'); return; }
         void fateDlg.close({ force: true });
-        const body = fateDlg.open({ title: 'Ask the Mythic Fate Chart' });
+        const body = openFresh(fateDlg, { title: 'Ask the Mythic Fate Chart' });
         body.innerHTML = `
             <div class="mo-dlg-form">
                 <label class="mo-field">
@@ -127,7 +135,7 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
             CoreAPI.showToast(`Could not load Oracle state: ${e.message}`, 'error');
             return;
         }
-        const body = atMsgDlg.open({ title: `Mythic Oracle at message #${seq}` });
+        const body = openFresh(atMsgDlg, { title: `Mythic Oracle at message #${seq}` });
         const snap = data.snapshot;
         const turn = data.turn;
         const sections = [];
@@ -146,7 +154,7 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
                 <h4>Campaign State <span class="mo-dim">(as of #${esc(snap.seq)})</span></h4>
                 <div class="mo-at-pills">
                     <span class="mo-pill">Scene #${esc(s.sceneNumber || 1)}</span>
-                    <span class="mo-pill is-chaos-${esc(s.chaos || 5)}">Chaos ${esc(s.chaos || 5)}/9</span>
+                    <span class="mo-pill${(s.chaos || 5) >= 7 ? ' is-no' : ''}">Chaos ${esc(s.chaos || 5)}/9</span>
                 </div>
                 ${s.sceneSummary ? `<p class="mo-at-summary">${esc(s.sceneSummary)}</p>` : ''}
                 <div class="mo-at-cols">
@@ -171,7 +179,7 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
 
     function openPresetImport({ onImported = () => {} } = {}) {
         void presetDlg.close({ force: true });
-        const body = presetDlg.open({ title: 'Import Mythic Theme Preset (JSON)' });
+        const body = openFresh(presetDlg, { title: 'Import Mythic Theme Preset (JSON)' });
         body.innerHTML = `
             <div class="mo-dlg-form">
                 <p class="mo-dim">Paste a Sigma Mythic Oracle or NeoTavern Mythic Agents JSON preset. Missing tables automatically fall back to the default Mythic GME 2e + UNE tables.</p>
@@ -188,7 +196,8 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
             btn.disabled = true;
             try {
                 const res = await call('/presets', 'POST', parsed);
-                CoreAPI.showToast(`Imported preset "${res.preset?.name || 'Custom'}"`, 'success');
+                const warn = res.warnings?.length ? ` (${res.warnings[0]})` : '';
+                CoreAPI.showToast(`Imported preset "${res.preset?.name || 'Custom'}"${warn}`, res.warnings?.length ? 'warning' : 'success', warn ? 7000 : undefined);
                 void presetDlg.close({ force: true });
                 onImported(res.preset);
             } catch (e) {
@@ -199,14 +208,17 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
         });
     }
 
-    async function openPresetExport(presetId) {
+    // Export a stored preset by id, or an editor draft handed over as an object
+    async function openPresetExport(presetId, preset = null) {
         void presetDlg.close({ force: true });
-        let res;
-        try { res = await call(`/presets/${encodeURIComponent(presetId)}`); } catch (e) {
-            CoreAPI.showToast(`Could not load preset: ${e.message}`, 'error');
-            return;
+        let res = preset ? { preset } : null;
+        if (!res) {
+            try { res = await call(`/presets/${encodeURIComponent(presetId)}`); } catch (e) {
+                CoreAPI.showToast(`Could not load preset: ${e.message}`, 'error');
+                return;
+            }
         }
-        const body = presetDlg.open({ title: `Export Preset: ${res.preset?.name || presetId}` });
+        const body = openFresh(presetDlg, { title: `Export Preset: ${res.preset?.name || presetId || 'Draft'}` });
         const json = JSON.stringify(res.preset, null, 2);
         body.innerHTML = `
             <div class="mo-dlg-form">
@@ -223,5 +235,52 @@ export function createDialogs(ctx, { onMutated = () => {} } = {}) {
         });
     }
 
-    return { openQuickFate, openAtMessage, openPresetImport, openPresetExport };
+    // ---- 4. Lore Twist Dialog (lore.entry.action): a Random Event aimed at one lorebook entry
+    const twistDlg = ctx.ui.dialog({
+        id: 'lore-twist',
+        label: 'Mythic Lore Twist',
+        icon: 'fa-dice-d20',
+        className: 'mo-dlg-content',
+    });
+
+    function openLoreTwist(entry, chatId, { onQueued = () => {} } = {}) {
+        void twistDlg.close({ force: true });
+        const label = String(entry?.comment || entry?.key?.[0] || 'Untitled entry');
+        const body = openFresh(twistDlg, { title: `Lore Twist: ${label}` });
+        body.innerHTML = `
+            <div class="mo-dlg-form">
+                <p class="mo-dim">Rolls an Event Focus and a Meaning pair aimed at this entry. Queued, it reaches the next reply as a Random Event that must touch this lore.</p>
+                ${entry?.content ? `<blockquote class="mo-lore-quote">${esc(String(entry.content).slice(0, 280))}${String(entry.content).length > 280 ? '…' : ''}</blockquote>` : ''}
+                <div class="mo-dlg-row">
+                    ${chatId ? `<label class="mo-check-inline">
+                        <input type="checkbox" class="cl-switch-input" data-mo-attach checked><span class="cl-switch" aria-hidden="true"></span>
+                        <span>Queue into the open chat's next reply</span>
+                    </label>` : '<span class="mo-dim">Open a chat to queue the twist into its next reply.</span>'}
+                    <button type="button" class="glass-btn is-primary" data-mo-twist><i class="fa-solid fa-dice-d20" aria-hidden="true"></i> Roll Twist</button>
+                </div>
+                <div class="mo-dlg-result cl-hidden" data-mo-result></div>
+            </div>`;
+        const btn = body.querySelector('[data-mo-twist]');
+        const attach = body.querySelector('[data-mo-attach]');
+        const out = body.querySelector('[data-mo-result]');
+        btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try {
+                const r = await call('/lore/twist', 'POST', {
+                    entry: { comment: entry?.comment || '', key: [...(entry?.key || [])], content: entry?.content || '' },
+                    chatId: chatId || null,
+                    attach: !!attach?.checked,
+                });
+                out.classList.remove('cl-hidden');
+                out.innerHTML = renderEventCard(r.event, esc) + (r.queued ? '<p class="mo-dim">Queued for the next reply.</p>' : '');
+                if (r.queued) onQueued(chatId);
+            } catch (e) {
+                CoreAPI.showToast(`Lore twist failed: ${e.message}`, 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        });
+    }
+
+    return { openQuickFate, openAtMessage, openPresetImport, openPresetExport, openLoreTwist };
 }

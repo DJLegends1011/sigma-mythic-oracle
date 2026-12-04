@@ -1,25 +1,41 @@
 // SPDX-License-Identifier: MIT
 // Mythic Oracle — Client half for Project Σ (API 2.12+).
-// Wires composer.send pre-flight analyzer, message.enhance badges, tabbed chat.window,
-// composer/chat/message actions, OOC Assistant interactive roll block, commands, shortcuts, and settings.
+// Wires composer.send pre-flight analyzer, message.enhance badges (reroll / flip / strict regenerate),
+// swipe & regenerate sync, tabbed chat.window, actions, OOC Assistant roll block, commands, shortcuts, settings.
 import { mountOraclePanel } from './panel.js';
 import { createDialogs, renderRollLine, renderEventCard } from './dialogs.js';
 import { mountAtlasView, renderCharacterCampaignTab } from './atlas.js';
 import { ODDS_LIST } from './constants.js';
 
 const ID = 'mythic-oracle';
+const SYNC_MODES = new Set(['swipe', 'regenerate']);
+
+// Outside-ctx state that dispose() tears down (ctx registrations are undone by the host itself)
+let teardown = () => {};
 
 export default {
     init(ctx) {
         const { CoreAPI } = ctx;
         const esc = (v) => CoreAPI.escapeHtml(String(v ?? ''));
         const call = ctx.server.call;
+        const chatPath = (chatId, sub = '') => `/chats/${encodeURIComponent(chatId)}${sub}`;
 
         // Per-chat cache of { state, turns } so message.enhance and composer.send stay snappy
         const cache = new Map();
         const loading = new Map();
+        const syncTimers = new Map();
         let activeChatId = null;
         let panel = null;
+        let atlasView = null;
+
+        teardown = () => {
+            for (const t of syncTimers.values()) clearTimeout(t);
+            syncTimers.clear();
+            cache.clear();
+            loading.clear();
+            panel = null;
+            atlasView = null;
+        };
 
         function remember(chatId, payload) {
             if (!chatId || !payload) return payload;
@@ -31,7 +47,7 @@ export default {
             if (!chatId) return Promise.resolve(null);
             if (cache.has(chatId)) return Promise.resolve(cache.get(chatId));
             if (!loading.has(chatId)) {
-                loading.set(chatId, call(`/chats/${encodeURIComponent(chatId)}`)
+                loading.set(chatId, call(chatPath(chatId))
                     .then(r => remember(chatId, r))
                     .catch(() => null)
                     .finally(() => loading.delete(chatId)));
@@ -39,12 +55,18 @@ export default {
             return loading.get(chatId);
         }
 
+        // One place that forgets a chat's cached state and refreshes what shows it
+        function invalidate(chatId, { soon = false, repaint = false, seq } = {}) {
+            if (!chatId) return;
+            cache.delete(chatId);
+            if (panel?.isOpen() && panel.chatId() === chatId) {
+                if (soon) panel.reloadSoon(); else void panel.reload();
+            }
+            if (repaint && chatId === activeChatId) ctx.messages.repaint(seq);
+        }
+
         const dialogs = createDialogs(ctx, {
-            onMutated: (cid) => {
-                cache.delete(cid);
-                if (panel?.isOpen() && panel.chatId() === cid) void panel.reload();
-                ctx.messages.repaint();
-            },
+            onMutated: (cid) => invalidate(cid, { repaint: true }),
         });
 
         // ---- 1. Tabbed GM Console (chat.window)
@@ -67,7 +89,7 @@ export default {
             onClose: () => panel?.rest(),
         });
 
-        // ---- 2. Before-send Fate Analyzer (composer.send async filter)
+        // ---- 2. Before-send Fate Analyzer (composer.send async filter, highest-first so it sees others' text)
         ctx.hooks.add('composer.send', async (text, context) => {
             const chatId = context?.chatId;
             if (!chatId || !String(text || '').trim()) return undefined;
@@ -77,7 +99,7 @@ export default {
 
             const slow = setTimeout(() => CoreAPI.showToast('Mythic Oracle: consulting the Fate Chart...', 'info', 2500), 1200);
             try {
-                const res = await call(`/chats/${encodeURIComponent(chatId)}/analyze`, 'POST', { text });
+                const res = await call(chatPath(chatId, '/analyze'), 'POST', { text });
                 if (res?.turn) {
                     const rolls = res.turn.rolls || [];
                     const events = res.turn.events || [];
@@ -86,8 +108,7 @@ export default {
                         const evTag = events.length ? ` · Event: ${events[0].focus}` : '';
                         CoreAPI.showToast(`Mythic Oracle: ${summary}${evTag}`, events.length ? 'warning' : 'info', 4500);
                     }
-                    cache.delete(chatId);
-                    if (panel?.isOpen() && panel.chatId() === chatId) panel.reloadSoon();
+                    invalidate(chatId, { soon: true });
                 }
             } catch (e) {
                 ctx.log('analyze failed', e);
@@ -96,9 +117,9 @@ export default {
                 clearTimeout(slow);
             }
             return undefined;
-        }, { priority: -90 });
+        }, { priority: -100 });
 
-        // ---- 3. Collapsible Fate Roll & Random Event badge under user messages (message.enhance)
+        // ---- 3. Collapsible Fate Roll badge under user messages (message.enhance)
         ctx.hooks.add('message.enhance', async ({ chatId, el, message, seq }) => {
             if (!message?.is_user || !el || !chatId) return;
             const data = await loadChat(chatId);
@@ -112,36 +133,48 @@ export default {
 
             const rolls = turn.rolls || [];
             const events = turn.events || [];
+            const softened = !!turn.audit?.softened;
             const labelBits = [];
             if (rolls.length) labelBits.push(rolls.map(r => `${r.outcome} (${r.roll})`).join(', '));
             if (events.length) labelBits.push(`${events.length} Random Event${events.length > 1 ? 's' : ''}`);
 
+            const auditHtml = softened ? `
+                <div class="mo-audit">
+                    <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                    <span>The reply may have softened a locked No (${esc((turn.audit.hits || []).join(', '))}).${turn.strict ? ' Strict retry is on.' : ''}</span>
+                    ${turn.id ? '<button type="button" class="cl-cwin-btn-text" data-mo-strict><i class="fa-solid fa-gavel" aria-hidden="true"></i> Regenerate strictly</button>' : ''}
+                </div>` : '';
+
             const details = document.createElement('details');
             details.className = 'cl-reasoning mo-turn-badge';
+            if (softened) details.classList.add('is-flagged');
             details.innerHTML = `
-                <summary><i class="fa-solid fa-dice-d20" aria-hidden="true"></i> Mythic Oracle: ${esc(labelBits.join(' · '))}</summary>
+                <summary><i class="fa-solid ${softened ? 'fa-triangle-exclamation' : 'fa-dice-d20'}" aria-hidden="true"></i> Mythic Oracle: ${esc(labelBits.join(' · '))}</summary>
                 <div class="cl-reasoning-body">
+                    ${auditHtml}
                     ${rolls.map((r, idx) => `
                         <div>
                             ${renderRollLine(r, esc)}
                             ${turn.id ? `<div class="mo-roll-tools">
                                 <button type="button" class="cl-cwin-btn-text" data-mo-reroll="${idx}"><i class="fa-solid fa-dice" aria-hidden="true"></i> Reroll</button>
                                 <button type="button" class="cl-cwin-btn-text" data-mo-flip="${idx}"><i class="fa-solid fa-repeat" aria-hidden="true"></i> Flip ${r.outcome.includes('Yes') ? 'No' : 'Yes'}</button>
-                                <button type="button" class="cl-cwin-btn-text" data-mo-regen><i class="fa-solid fa-rotate-right" aria-hidden="true"></i> Regen Reply</button>
+                                <button type="button" class="cl-cwin-btn-text" data-mo-regen><i class="fa-solid fa-feather" aria-hidden="true"></i> Rewrite Reply</button>
                             </div>` : ''}
                         </div>`).join('')}
                     ${events.map(ev => renderEventCard(ev, esc)).join('')}
                 </div>`;
+            if (softened) details.open = true;
             if (turn.id) {
+                const turnPath = chatPath(chatId, `/turns/${encodeURIComponent(turn.id)}`);
                 for (const b of details.querySelectorAll('[data-mo-reroll]')) {
                     b.addEventListener('click', async () => {
                         const idx = Number(b.dataset.moReroll);
                         b.disabled = true;
                         try {
-                            const r = await call(`/chats/${encodeURIComponent(chatId)}/turns/${encodeURIComponent(turn.id)}/rolls/${idx}/reroll`, 'POST', {});
-                            CoreAPI.showToast(`Rerolled: ${r.roll.outcome} (d100=${r.roll.roll})`, 'info', 3500);
-                            cache.delete(chatId);
-                            ctx.messages.repaint(seq);
+                            const r = await call(`${turnPath}/rolls/${idx}/reroll`, 'POST', {});
+                            const past = r.appliedToLive === false ? ' (past turn: the live campaign is unchanged)' : '';
+                            CoreAPI.showToast(`Rerolled: ${r.roll.outcome} (d100=${r.roll.roll})${past}`, 'info', 4000);
+                            invalidate(chatId, { repaint: true, seq });
                         } catch (e) { CoreAPI.showToast(`Reroll failed: ${e.message}`, 'error'); b.disabled = false; }
                     });
                 }
@@ -152,16 +185,25 @@ export default {
                         const next = cur.includes('Yes') ? 'No' : 'Yes';
                         b.disabled = true;
                         try {
-                            await call(`/chats/${encodeURIComponent(chatId)}/turns/${encodeURIComponent(turn.id)}/rolls/${idx}/override`, 'PATCH', { outcome: next });
+                            await call(`${turnPath}/rolls/${idx}/override`, 'PATCH', { outcome: next });
                             CoreAPI.showToast(`Overrode verdict -> ${next}`, 'info', 3000);
-                            cache.delete(chatId);
-                            ctx.messages.repaint(seq);
+                            invalidate(chatId, { repaint: true, seq });
                         } catch (e) { CoreAPI.showToast(`Override failed: ${e.message}`, 'error'); b.disabled = false; }
                     });
                 }
                 for (const b of details.querySelectorAll('[data-mo-regen]')) {
                     b.addEventListener('click', () => void ctx.commands.run('chat.regenerate'));
                 }
+                details.querySelector('[data-mo-strict]')?.addEventListener('click', async (e) => {
+                    const b = e.currentTarget;
+                    b.disabled = true;
+                    try {
+                        await call(`${turnPath}/strict`, 'POST', { on: true });
+                        invalidate(chatId);
+                        const ok = await ctx.commands.run('chat.regenerate');
+                        if (ok === false) CoreAPI.showToast('Strict retry is on; press Regenerate once the chat is idle.', 'info', 4000);
+                    } catch (err) { CoreAPI.showToast(`Strict retry failed: ${err.message}`, 'error'); b.disabled = false; }
+                });
             }
             textEl.after(details);
         });
@@ -172,29 +214,29 @@ export default {
             render(el, { chatId, text }) {
                 let spec;
                 try { spec = JSON.parse(text); } catch { spec = { question: String(text || '').trim(), odds: '50/50' }; }
-                const q = String(spec?.question || '').trim();
+                const q = String(spec?.question || '').trim().slice(0, 300);
                 const odds = ODDS_LIST.includes(spec?.odds) ? spec.odds : '50/50';
                 if (!q) return;
-                el.innerHTML = `
-                    <div class="mo-asst-card">
-                        <div class="mo-asst-head">
-                            <span><i class="fa-solid fa-dice-d20" aria-hidden="true"></i> <strong>Suggested Fate Roll</strong> (${esc(odds)})</span>
-                            <button type="button" class="cl-cwin-btn-text is-primary" data-mo-asst-go ${chatId ? '' : 'disabled'}>Roll Now</button>
-                        </div>
-                        <div>${esc(q)}</div>
-                        <div class="mo-asst-out cl-hidden" data-mo-asst-out></div>
-                    </div>`;
-                const btn = el.querySelector('[data-mo-asst-go]');
-                const out = el.querySelector('[data-mo-asst-out]');
+                const root = document.createElement('div');
+                root.className = 'mo-asst-card';
+                root.innerHTML = `
+                    <div class="mo-asst-head">
+                        <span><i class="fa-solid fa-dice-d20" aria-hidden="true"></i> <strong>Suggested Fate Roll</strong> (${esc(odds)})</span>
+                        <button type="button" class="cl-cwin-btn-text is-primary" data-mo-asst-go ${chatId ? '' : 'disabled'}>Roll Now</button>
+                    </div>
+                    <div>${esc(q)}</div>
+                    <div class="mo-asst-out cl-hidden" data-mo-asst-out></div>`;
+                el.replaceChildren(root);
+                const btn = root.querySelector('[data-mo-asst-go]');
+                const out = root.querySelector('[data-mo-asst-out]');
                 btn?.addEventListener('click', async () => {
                     if (!chatId) return;
                     btn.disabled = true;
                     try {
-                        const r = await call(`/chats/${encodeURIComponent(chatId)}/fate`, 'POST', { question: q, odds, attachToNext: true });
+                        const r = await call(chatPath(chatId, '/fate'), 'POST', { question: q, odds, attachToNext: true });
                         out.classList.remove('cl-hidden');
                         out.innerHTML = renderRollLine(r.roll, esc) + (r.event ? renderEventCard(r.event, esc) : '');
-                        cache.delete(chatId);
-                        if (panel?.isOpen() && panel.chatId() === chatId) void panel.reload();
+                        invalidate(chatId);
                     } catch (e) {
                         CoreAPI.showToast(`Roll failed: ${e.message}`, 'error');
                         btn.disabled = false;
@@ -219,36 +261,50 @@ export default {
             run: ({ chatId, seq }) => dialogs.openAtMessage(chatId, seq),
         });
 
+        async function sceneCheck(chatId) {
+            if (!chatId) return;
+            try {
+                const r = await call(chatPath(chatId, '/scene-check'), 'POST', { attachToNext: true });
+                CoreAPI.showToast(`Scene #${r.state.sceneNumber}: ${r.check.kind.toUpperCase()} (d10=${r.check.roll} vs Chaos ${r.check.chaos})`, r.check.kind === 'expected' ? 'info' : 'warning', 5000);
+                invalidate(chatId);
+            } catch (e) { CoreAPI.showToast(`Scene check failed: ${e.message}`, 'error'); }
+        }
+
+        async function randomEvent(chatId) {
+            if (!chatId) return;
+            try {
+                const r = await call(chatPath(chatId, '/event'), 'POST', { attachToNext: true });
+                CoreAPI.showToast(`Random Event: ${r.event.focus} — ${r.event.action} + ${r.event.subject}`, 'warning', 5500);
+                invalidate(chatId);
+            } catch (e) { CoreAPI.showToast(`Random event failed: ${e.message}`, 'error'); }
+        }
+
+        async function toggleChat(chatId) {
+            if (!chatId) return;
+            try {
+                const cur = await call(chatPath(chatId));
+                const nextEnabled = !cur?.state?.enabled;
+                await call(chatPath(chatId), 'PATCH', { enabled: nextEnabled });
+                invalidate(chatId);
+                CoreAPI.showToast(`Mythic Oracle ${nextEnabled ? 'enabled' : 'paused'} for this chat`, 'info', 3000);
+            } catch (e) { CoreAPI.showToast(`Toggle failed: ${e.message}`, 'error'); }
+        }
+
         ctx.ui.addAction('chat', {
             id: 'scene-check',
             label: 'Mythic: New Scene Check',
             icon: 'fa-clapperboard',
-            run: async ({ chatId }) => {
-                try {
-                    const r = await call(`/chats/${encodeURIComponent(chatId)}/scene-check`, 'POST', { attachToNext: true });
-                    CoreAPI.showToast(`Scene #${r.state.sceneNumber}: ${r.check.kind.toUpperCase()} (d10=${r.check.roll} vs Chaos ${r.check.chaos})`, r.check.kind === 'expected' ? 'info' : 'warning', 5000);
-                    cache.delete(chatId);
-                    if (panel?.isOpen() && panel.chatId() === chatId) void panel.reload();
-                } catch (e) { CoreAPI.showToast(`Scene check failed: ${e.message}`, 'error'); }
-            },
+            run: ({ chatId }) => sceneCheck(chatId),
         });
 
         ctx.ui.addAction('chat', {
             id: 'random-event',
             label: 'Mythic: Roll Random Event',
             icon: 'fa-bolt',
-            run: async ({ chatId }) => {
-                try {
-                    const r = await call(`/chats/${encodeURIComponent(chatId)}/event`, 'POST', { attachToNext: true });
-                    CoreAPI.showToast(`Random Event: ${r.event.focus} — ${r.event.action} + ${r.event.subject}`, 'warning', 5500);
-                    cache.delete(chatId);
-                    if (panel?.isOpen() && panel.chatId() === chatId) void panel.reload();
-                } catch (e) { CoreAPI.showToast(`Random event failed: ${e.message}`, 'error'); }
-            },
+            run: ({ chatId }) => randomEvent(chatId),
         });
 
         // ---- 5b. Full-screen Atlas (shell.view), Library Card Badge, Character Details Tab, Lore & Chat Card Actions
-        let atlasView = null;
         ctx.ui.contribute('shell.view', {
             id: 'atlas',
             label: 'Mythic Atlas',
@@ -281,59 +337,28 @@ export default {
             id: 'roll-twist',
             label: 'Mythic: Roll Lore Twist',
             icon: 'fa-dice-d20',
-            run: async ({ entry }) => {
-                try {
-                    const r = await call('/lore/twist', 'POST', {});
-                    const label = entry?.comment || entry?.key?.[0] || 'Entry';
-                    CoreAPI.showToast(`Twist for "${label}": ${r.event.focus} — ${r.meaning.action} + ${r.meaning.subject} (${r.meaning.descriptor})`, 'info', 7000);
-                } catch (e) { CoreAPI.showToast(`Lore twist failed: ${e.message}`, 'error'); }
-            },
+            run: ({ entry, chatId }) => dialogs.openLoreTwist(entry, chatId || activeChatId, {
+                onQueued: (cid) => invalidate(cid),
+            }),
         });
 
         ctx.ui.addAction('chatCard', {
             id: 'toggle-oracle',
             label: 'Toggle Mythic Oracle',
             icon: 'fa-dice-d20',
-            run: async ({ chatId }) => {
-                try {
-                    const cur = await call(`/chats/${encodeURIComponent(chatId)}`);
-                    const nextEnabled = !cur?.state?.enabled;
-                    await call(`/chats/${encodeURIComponent(chatId)}`, 'PATCH', { enabled: nextEnabled });
-                    cache.delete(chatId);
-                    CoreAPI.showToast(`Mythic Oracle ${nextEnabled ? 'enabled' : 'paused'} for this chat`, 'info', 3000);
-                } catch (e) { CoreAPI.showToast(`Toggle failed: ${e.message}`, 'error'); }
-            },
+            when: ({ chatId }) => !!chatId,
+            run: ({ chatId }) => toggleChat(chatId),
         });
 
         // ---- 6. Commands & Keyboard Shortcuts
         ctx.commands.register('ask-fate', () => dialogs.openQuickFate(activeChatId), { title: 'Mythic Oracle: Ask Fate Chart' });
-        ctx.commands.register('scene-check', async () => {
-            if (!activeChatId) return;
-            const r = await call(`/chats/${encodeURIComponent(activeChatId)}/scene-check`, 'POST', { attachToNext: true });
-            CoreAPI.showToast(`Scene #${r.state.sceneNumber}: ${r.check.kind.toUpperCase()} (d10=${r.check.roll})`, 'info', 4500);
-            cache.delete(activeChatId);
-            if (panel?.isOpen() && panel.chatId() === activeChatId) void panel.reload();
-        }, { title: 'Mythic Oracle: New Scene Check' });
-        ctx.commands.register('random-event', async () => {
-            if (!activeChatId) return;
-            const r = await call(`/chats/${encodeURIComponent(activeChatId)}/event`, 'POST', { attachToNext: true });
-            CoreAPI.showToast(`Random Event: ${r.event.focus} (${r.event.action} + ${r.event.subject})`, 'warning', 5000);
-            cache.delete(activeChatId);
-            if (panel?.isOpen() && panel.chatId() === activeChatId) void panel.reload();
-        }, { title: 'Mythic Oracle: Roll Random Event' });
-        ctx.commands.register('toggle-chat', async () => {
-            if (!activeChatId) return;
-            const data = await loadChat(activeChatId);
-            const nextEnabled = !data?.state?.enabled;
-            await call(`/chats/${encodeURIComponent(activeChatId)}`, 'PATCH', { enabled: nextEnabled });
-            cache.delete(activeChatId);
-            CoreAPI.showToast(`Mythic Oracle ${nextEnabled ? 'enabled' : 'paused'} for this chat`, 'info', 2500);
-            if (panel?.isOpen() && panel.chatId() === activeChatId) void panel.reload();
-        }, { title: 'Mythic Oracle: Toggle for Current Chat' });
+        ctx.commands.register('scene-check', () => sceneCheck(activeChatId), { title: 'Mythic Oracle: New Scene Check' });
+        ctx.commands.register('random-event', () => randomEvent(activeChatId), { title: 'Mythic Oracle: Roll Random Event' });
+        ctx.commands.register('toggle-chat', () => toggleChat(activeChatId), { title: 'Mythic Oracle: Toggle for Current Chat' });
 
         ctx.keys.register({ id: 'ask-fate', label: 'Ask Mythic Fate Chart', key: 'Alt+Shift+F', scope: 'conversation', run: () => dialogs.openQuickFate(activeChatId) });
-        ctx.keys.register({ id: 'scene-check', label: 'Mythic New Scene Check', key: 'Alt+Shift+S', scope: 'conversation', run: () => void ctx.commands.run(`${ID}.scene-check`) });
-        ctx.keys.register({ id: 'random-event', label: 'Mythic Roll Random Event', key: 'Alt+Shift+E', scope: 'conversation', run: () => void ctx.commands.run(`${ID}.random-event`) });
+        ctx.keys.register({ id: 'scene-check', label: 'Mythic New Scene Check', key: 'Alt+Shift+S', scope: 'conversation', run: () => void sceneCheck(activeChatId) });
+        ctx.keys.register({ id: 'random-event', label: 'Mythic Roll Random Event', key: 'Alt+Shift+E', scope: 'conversation', run: () => void randomEvent(activeChatId) });
 
         // ---- 7. Live event syncing
         ctx.events.on('conversation.changed', ({ chatId }) => {
@@ -342,17 +367,37 @@ export default {
             if (panel?.isOpen() && chatId && chatId !== panel.chatId()) void panel.show(chatId);
         });
         ctx.events.on('chat.updated', ({ ids, fields }) => {
-            if (!fields.some(f => f.startsWith(`${ID}.`))) return;
-            for (const cid of ids) cache.delete(cid);
-            if (panel?.isOpen() && ids.includes(panel.chatId())) void panel.reload();
-            if (activeChatId && ids.includes(activeChatId)) ctx.messages.repaint();
+            const own = (fields || []).filter(f => f.startsWith(`${ID}.`));
+            if (!own.length) return;
+            for (const cid of ids) invalidate(cid, { repaint: true });
+            // reply.final reports audit + log only when it flagged a softened No
+            if (own.includes(`${ID}.audit`) && own.includes(`${ID}.log`) && ids.includes(activeChatId)) {
+                CoreAPI.showToast('Mythic Oracle: the reply may have softened a locked No. Open the roll badge to retry strictly.', 'warning', 6000);
+            }
         });
         for (const ev of ['message.created', 'message.updated', 'message.deleted']) {
-            ctx.events.on(ev, ({ chatId }) => {
-                if (chatId) cache.delete(chatId);
-                if (panel?.isOpen() && chatId === panel.chatId()) panel.reloadSoon();
-            });
+            ctx.events.on(ev, ({ chatId }) => invalidate(chatId, { soon: true }));
         }
+
+        // Swipe / regenerate: the campaign follows the reply that is shown (the server keeps one snapshot per reply text)
+        function syncSwipe(chatId, seq) {
+            if (!chatId) return;
+            clearTimeout(syncTimers.get(chatId));
+            // quick swipes through several alternates settle on the last one shown
+            syncTimers.set(chatId, setTimeout(async () => {
+                syncTimers.delete(chatId);
+                const data = await loadChat(chatId);
+                if (!data?.state?.enabled) return;
+                try {
+                    const r = await call(chatPath(chatId, '/swipe-sync'), 'POST', Number.isInteger(seq) ? { seq } : {});
+                    if (r?.synced) invalidate(chatId);
+                } catch (e) { ctx.log('swipe sync failed', e); }
+            }, 250));
+        }
+        ctx.events.on('message.swiped', ({ chatId, seq }) => syncSwipe(chatId, seq));
+        ctx.events.on('generation.ended', ({ chatId, mode, seq }) => {
+            if (SYNC_MODES.has(mode)) syncSwipe(chatId, seq);
+        });
 
         // ---- 8. Settings Section
         ctx.ui.addSettingsSection((el) => {
@@ -367,7 +412,11 @@ export default {
                 </div>
                 <div class="settings-row">
                     <label><input type="checkbox" class="cl-switch-input" data-mo-chk="autoSceneUpdate"><span class="cl-switch" aria-hidden="true"></span> Auto-update Scene, NPCs & Chaos after replies</label>
-                    <span class="settings-hint">Runs a background Scene Director job after each reply to adjust Chaos Factor, track new NPCs (with UNE profiles), and update plot threads.</span>
+                    <span class="settings-hint">Runs a background Scene Director job after each reply, swipe and regenerate to adjust Chaos Factor, track new NPCs (with UNE profiles), and update plot threads. Swiping back to an earlier reply restores that reply's campaign state.</span>
+                </div>
+                <div class="settings-row">
+                    <label><input type="checkbox" class="cl-switch-input" data-mo-chk="softeningCheck"><span class="cl-switch" aria-hidden="true"></span> Flag replies that soften a locked No</label>
+                    <span class="settings-hint">Reads each finished reply for rescue phrasing ("luckily", "just in time", "somehow manages") after a No or Exceptional No, marks the roll badge, and offers a strict regenerate. The reply itself is never changed.</span>
                 </div>
                 <div class="settings-row">
                     <label><input type="checkbox" class="cl-switch-input" data-mo-chk="virtualLorebook"><span class="cl-switch" aria-hidden="true"></span> Virtual Lorebook (inject UNE NPCs &amp; Threads on keyword match)</label>
@@ -388,9 +437,10 @@ export default {
                 <div class="settings-row">
                     <label>Random Event trigger rule</label>
                     <select class="cl-select-fluid" data-mo-sel="eventTrigger">
-                        <option value="doubles">Mythic GME 2e Doubles (11, 22..99 &lt;= Chaos)</option>
-                        <option value="chaos_die">Chaos Die (1d10 &lt;= Chaos on every Fate roll)</option>
+                        <option value="doubles">Mythic 2e Doubles</option>
+                        <option value="chaos_die">Chaos Die</option>
                     </select>
+                    <span class="settings-hint">Doubles: a d100 of 11, 22 … 99 whose digit is at or under the Chaos Factor. Chaos Die: a 1d10 at or under the Chaos Factor on every Fate roll.</span>
                 </div>
                 <div class="settings-row">
                     <label>Reasoning effort (for analyzer & director)</label>
@@ -411,16 +461,21 @@ export default {
                 </div>
                 <div class="settings-row">
                     <label>Max tokens (analyzer & director)</label>
-                    <div class="settings-input-group u-row"><input type="number" class="glass-input settings-input-sm" min="256" max="16000" step="128" data-mo-num="maxTokens" value="${esc(get('maxTokens'))}"></div>
+                    <div class="settings-input-group u-row"><input type="number" class="glass-input settings-input-sm mo-wide" min="256" max="16000" step="128" data-mo-num="maxTokens" value="${esc(get('maxTokens'))}"></div>
                 </div>
                 <div class="settings-row">
                     <label>Prompt injection placement</label>
                     <select class="cl-select-fluid" data-mo-sel="placement">
-                        <option value="at_depth">Inside conversation (at depth)</option>
+                        <option value="at_depth">Inside conversation</option>
                         <option value="pre_history">Before conversation</option>
                         <option value="post_history">After conversation</option>
-                        <option value="none">Macro only ({{mythic_state}} / {{mythic_verdict}})</option>
+                        <option value="none">Macro only</option>
                     </select>
+                    <span class="settings-hint">Applies to both the campaign state and the locked verdict. Macro only: place {{mythic_state}} / {{mythic_verdict}} in your preset yourself.</span>
+                </div>
+                <div class="settings-row">
+                    <label>Depth (inside conversation)</label>
+                    <div class="settings-input-group u-row"><input type="number" class="glass-input settings-input-sm" min="0" max="20" step="1" data-mo-num="depth" value="${esc(get('depth'))}"></div>
                 </div>
                 <div class="settings-row">
                     <label>Prompt block role</label>
@@ -460,5 +515,10 @@ export default {
                 void ctx.ui.connectionSelect(prof, { key: k }).then(() => CoreAPI.initCustomSelect?.(prof));
             }
         });
+    },
+
+    dispose() {
+        teardown();
+        teardown = () => {};
     },
 };

@@ -16,6 +16,15 @@ Instead of trusting an LLM to roll dice or resist sycophancy, Mythic Oracle spli
 - **Time-Travel Inspection (`message.action`):** *Oracle at This Message* shows the exact Chaos Factor, NPCs, Threads, and Fate Rolls as of any message (synced via SQLite FK cascade).
 - **OOC Assistant Integration:** Registers an Assistant Context Source (`Mythic Oracle`) and an interactive ` ```mythic-oracle-roll ` block so Sigma's OOC Assistant can suggest clickable Fate Rolls.
 - **3 Built-in Theme Presets + JSON Import/Export:** *Mythic Universal (Classic)*, *Neon & Noir (Cyberpunk)*, and *Eldritch & Dread (Horror)*, plus full JSON import compatible with NeoTavern Mythic Agents presets.
+- **Swipes & regenerates follow the campaign (`message.swiped`, `generation.ended`):** every reply text keeps its own snapshot. A new alternate starts from the campaign as it stood before the reply and gets its own Scene Director pass; swiping back to an earlier alternate restores that alternate's Chaos, NPCs and threads. A Director pass that finishes after you swiped away is dropped instead of overwriting the reply you're looking at.
+- **Anti-softening audit (`reply.final`):** after a `No` or `Exceptional No`, the finished reply is read for rescue phrasing ("luckily", "just in time", "somehow manages"). The roll badge turns red and offers **Regenerate strictly**, which adds a strict-retry rule to the verdict block. The reply text itself is never changed. Switch it off in settings.
+- **Live reroll / flip on the roll badge (`message.enhance`):** reroll or flip any verdict and rewrite the reply. Rerolling an older turn only rewrites that turn's record; the live campaign stays as it is.
+- **Virtual lorebook (`lore.candidates`):** active UNE NPCs and threads reach Sigma's lore engine as `ext:mythic-oracle:cast`, injected only when mentioned.
+- **Branch-aware timelines (`chat.created` + `branchOf`):** a branch at message #N starts from the campaign as of #N, with only the rolls of messages it keeps.
+- **Library integration (`ctx.query`, `character.card.badge`, `character.details.tab`):** a `Chaos X/9` badge on character cards, filter and sort by Chaos, campaign count or cast size, and a **Mythic** tab in Character Details.
+- **Mythic Atlas (`shell.view`):** every campaign, a global UNE codex, and the **Preset Editor**: the Fate Chart (each Chaos row, all 11 odds), Event Focus rows with live 1–100 coverage and overlap checks, every Meaning and UNE list. Built-ins open as a copy; your presets save in place. The server rejects a bad cell or focus expression by name.
+- **Lore actions (`lore.entry.action`, `ctx.stores.worlds`):** **Promote UNE NPC → Lorebook Entry** from the NPCs tab, and **Roll Lore Twist** on any lorebook entry: a Random Event aimed at that entry, optionally queued into the open chat's next reply with the entry's text.
+- **Chat export (`chat.export`):** the campaign state and roll log ride along in exported chats.
 
 ## Macros
 

@@ -83,26 +83,121 @@ export function validatePreset(raw) {
     const name = String(raw.name || '').trim();
     if (!name || name.length > 64) return { ok: false, error: 'Preset needs a name (1-64 characters)' };
     const data = raw.data && typeof raw.data === 'object' ? raw.data : raw;
+    const warnings = [];
     if (data.eventGeneration?.focuses) {
         if (!Array.isArray(data.eventGeneration.focuses)) return { ok: false, error: 'eventGeneration.focuses must be an array' };
+        if (data.eventGeneration.focuses.length > PRESET_LIMITS.focuses) return { ok: false, error: `At most ${PRESET_LIMITS.focuses} Event Focus rows` };
         for (const f of data.eventGeneration.focuses) {
-            if (typeof f?.focus !== 'string' || typeof f?.min !== 'number' || typeof f?.max !== 'number') {
+            if (typeof f?.focus !== 'string' || !f.focus.trim() || typeof f?.min !== 'number' || typeof f?.max !== 'number') {
                 return { ok: false, error: 'Each focus needs numeric min, max, and string focus' };
+            }
+            if (!Number.isInteger(f.min) || !Number.isInteger(f.max) || f.min < 1 || f.max > 100 || f.min > f.max) {
+                return { ok: false, error: `Focus "${f.focus}" needs whole numbers with 1 <= min <= max <= 100` };
             }
             if (f.action) {
                 try { parseExpr(f.action); } catch (e) { return { ok: false, error: `Invalid focus action "${f.action}": ${e.message}` }; }
             }
         }
+        const gaps = focusCoverageGaps(data.eventGeneration.focuses);
+        if (gaps.length) warnings.push(`Event Focus rolls ${gaps.join(', ')} match no row and fall back to the first row`);
     }
-    const resolved = resolvePresetData(data);
+    if (data.fateChart !== undefined) {
+        const err = fateChartError(data.fateChart);
+        if (err) return { ok: false, error: err };
+    }
+    const resolved = resolvePresetData(cleanPresetLists(data));
+    if (data.fateChart) resolved.fateChart = mergeFateChart(data.fateChart);
     return {
         ok: true,
+        warnings,
         preset: {
             name,
             description: String(raw.description || '').trim().slice(0, 240),
             data: resolved,
         },
     };
+}
+
+export const PRESET_LIMITS = Object.freeze({ focuses: 40, listItems: 300, itemChars: 80 });
+
+const LIST_KEYS = Object.freeze({
+    eventGeneration: ['actions', 'subjects', 'descriptors'],
+    une: ['modifiers', 'nouns', 'power_levels', 'motivation_verbs', 'motivation_nouns', 'moods', 'discussion_focuses'],
+});
+
+// Word lists are trimmed, deduped and capped so a pasted preset can't bloat every row of the table.
+function cleanPresetLists(data) {
+    const out = { ...data };
+    const clean = (arr) => (Array.isArray(arr)
+        ? [...new Set(arr.map(x => String(x ?? '').trim().slice(0, PRESET_LIMITS.itemChars)).filter(Boolean))].slice(0, PRESET_LIMITS.listItems)
+        : arr);
+    for (const [group, keys] of Object.entries(LIST_KEYS)) {
+        if (!data[group] || typeof data[group] !== 'object') continue;
+        out[group] = { ...data[group] };
+        for (const k of keys) if (Array.isArray(data[group][k])) out[group][k] = clean(data[group][k]);
+    }
+    if (Array.isArray(data.characterTypes)) out.characterTypes = clean(data.characterTypes).slice(0, 12);
+    if (Array.isArray(data.eventGeneration?.focuses)) {
+        out.eventGeneration = {
+            ...(out.eventGeneration || {}),
+            focuses: data.eventGeneration.focuses.map(f => ({
+                min: f.min,
+                max: f.max,
+                focus: String(f.focus).trim().slice(0, PRESET_LIMITS.itemChars),
+                ...(f.action ? { action: String(f.action).trim().slice(0, 200) } : {}),
+            })),
+        };
+    }
+    return out;
+}
+
+/** d100 values (as ranges like "8-12") that no focus row covers. */
+export function focusCoverageGaps(focuses) {
+    const covered = new Array(101).fill(false);
+    for (const f of Array.isArray(focuses) ? focuses : []) {
+        for (let n = Math.max(1, f.min); n <= Math.min(100, f.max); n++) covered[n] = true;
+    }
+    const gaps = [];
+    for (let n = 1; n <= 100; n++) {
+        if (covered[n]) continue;
+        let end = n;
+        while (end < 100 && !covered[end + 1]) end++;
+        gaps.push(n === end ? String(n) : `${n}-${end}`);
+        n = end;
+    }
+    return gaps;
+}
+
+function fateChartError(chart) {
+    if (!chart || typeof chart !== 'object' || Array.isArray(chart)) return 'fateChart must be an object keyed by Chaos 1-9';
+    for (const [chaos, row] of Object.entries(chart)) {
+        if (!/^[1-9]$/.test(chaos)) return `fateChart key "${chaos}" must be a Chaos Factor 1-9`;
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return `fateChart row ${chaos} must be an object keyed by odds`;
+        for (const [odds, e] of Object.entries(row)) {
+            if (!ODDS_LIST.includes(odds)) return `fateChart row ${chaos}: unknown odds "${odds}"`;
+            const nums = [e?.chance, e?.exceptional_yes, e?.exceptional_no];
+            if (!nums.every(n => Number.isInteger(n))) return `fateChart ${chaos}/${odds} needs whole-number chance, exceptional_yes, exceptional_no`;
+            // the standard chart itself goes negative (Chaos 1 / Impossible is -20)
+            if (e.chance < -100 || e.chance > 200) return `fateChart ${chaos}/${odds}: chance must be -100 to 200`;
+            if (e.exceptional_yes < 0 || e.exceptional_yes > 100) return `fateChart ${chaos}/${odds}: exceptional_yes must be 0-100`;
+            if (e.exceptional_no !== 0 && (e.exceptional_no < 1 || e.exceptional_no > 101)) return `fateChart ${chaos}/${odds}: exceptional_no must be 0 (never) or 1-101`;
+        }
+    }
+    return null;
+}
+
+/** A partial chart (one edited row) is laid over the default chart, so every Chaos/odds cell exists. */
+export function mergeFateChart(chart) {
+    const out = {};
+    for (let c = 1; c <= 9; c++) {
+        const key = String(c);
+        out[key] = {};
+        for (const odds of ODDS_LIST) {
+            const cell = chart?.[key]?.[odds] || DEFAULT_FATE_CHART[key][odds];
+            out[key][odds] = { chance: cell.chance, exceptional_yes: cell.exceptional_yes, exceptional_no: cell.exceptional_no };
+        }
+    }
+    return out;
 }
 
 /**

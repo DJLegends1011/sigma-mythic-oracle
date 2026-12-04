@@ -236,10 +236,15 @@ export function formatStateBlock(state) {
     return lines.join('\n');
 }
 
+export const STRICT_RETRY_RULE = `STRICT RETRY: the previous draft of this reply rescued a locked 'No'. This time the failure lands in full: no luck, no last-second save, no "somehow manages". Show the cost.`;
+
 /**
  * Format the locked Fate Roll + Random Event directive for the current turn.
+ * @param {object | null} turn
+ * @param {string} [customRules]
+ * @param {{ strict?: boolean }} [opts] strict adds the retry rule after a softened draft
  */
-export function formatVerdictBlock(turn, customRules = '') {
+export function formatVerdictBlock(turn, customRules = '', opts = {}) {
     if (!turn) return '';
     const rolls = Array.isArray(turn.rolls) ? turn.rolls : [];
     const events = Array.isArray(turn.events) ? turn.events : [];
@@ -247,6 +252,7 @@ export function formatVerdictBlock(turn, customRules = '') {
     if (!rolls.length && !events.length && !sceneCheck) return '';
 
     const lines = [customRules?.trim() || DEFAULT_NARRATION_RULES];
+    if (opts.strict && rolls.some(r => r.outcome === 'No' || r.outcome === 'Exceptional No')) lines.push(STRICT_RETRY_RULE);
     if (sceneCheck && sceneCheck.kind !== 'expected') {
         lines.push(`Scene Check: ${sceneCheck.kind.toUpperCase()} SCENE (rolled ${sceneCheck.roll} vs Chaos ${sceneCheck.chaos}).`);
         if (sceneCheck.meaning) {
@@ -266,6 +272,7 @@ export function formatVerdictBlock(turn, customRules = '') {
             if (ev.characters?.length) bits.push(`Involving: ${ev.characters.map(c => c.name).join(', ')}`);
             if (ev.threads?.length) bits.push(`Thread: ${ev.threads.join(', ')}`);
             lines.push(`- ${bits.join(' | ')}`);
+            if (ev.lore) lines.push(`  * Twist on this lore: ${ev.lore}`);
             for (const npc of ev.newNpcs || []) {
                 const u = npc.une || DEFAULT_UNE;
                 lines.push(`  * Introduce New NPC (${npc.type}): ${u.modifier} ${u.noun} (${u.power_level || 'Comparable'}) — wants to ${u.motivation_verb} ${u.motivation_noun}; demeanor: ${u.mood || 'Neutral'}. Give them a fitting name in-world.`);

@@ -1,7 +1,7 @@
 {
     "id": "mythic-oracle",
     "name": "Mythic Oracle",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "author": "DJLegends",
     "description": "Solo-TTRPG Game Master Emulator (Mythic GME 2e + UNE): real d100 Fate Chart rolls, Chaos Factor 1-9, Random Events, Scene Checks, and UNE NPC generation wired directly into Sigma's prompt and assistant.",
     "requires": { "api": "2.12" },
@@ -24,8 +24,8 @@
         "enabledByDefault": false,
         "autoAnalyze": true,
         "autoSceneUpdate": true,
-        "autoInitScene": true,
         "virtualLorebook": true,
+        "softeningCheck": true,
         "analyzerProfileId": "",
         "directorProfileId": "",
         "reasoning": "off",

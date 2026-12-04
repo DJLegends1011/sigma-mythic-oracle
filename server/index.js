@@ -12,9 +12,16 @@ import {
     buildAnalyzerMessages, parseAnalyzerOutput, buildInitSceneMessages,
     buildDirectorMessages, parseDirectorOutput, formatStateBlock, formatVerdictBlock, extractJson,
 } from '../shared/prompts.js';
+import { detectSoftening } from '../shared/softening.js';
 
 const LOG_MAX = 250;
 const TURNS_MAX = 150;
+// Bounds on text any page code can send straight to a route (sigma-ext-ui: commands get the route's checks)
+const MAX_PLAYER_TEXT = 8000;
+const MAX_QUESTION = 300;
+const MAX_LORE_TEXT = 600;
+// Snapshot key holding the campaign as it stood before the reply at that seq (the start of every alternate)
+const BEFORE_REPLY = '@before';
 const PLACEMENTS = ['pre_history', 'post_history', 'at_depth', 'none'];
 const ROLES = ['system', 'user', 'assistant'];
 const EFFORTS = ['low', 'medium', 'high'];
@@ -106,6 +113,7 @@ export const migrations = [
 export function register(router, ctx) {
     const ID = ctx.manifest.id;
     const setting = (db, k) => ctx.setting(db, k);
+    const triggerMode = (db) => (setting(db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles');
     const { shown: shownText, digest: digestOf } = ctx.messages;
 
     const reportChat = (db, chatId, fields = ['state']) => {
@@ -122,6 +130,7 @@ export function register(router, ctx) {
         ctx.query.ruleField({ key: 'npcs', table: 'x_mythic_oracle_char_summary', column: 'total_npcs', label: 'Mythic UNE Cast Size', type: 'number' });
         ctx.query.sortKey({ key: 'chaos', table: 'x_mythic_oracle_char_summary', column: 'max_chaos', label: 'Mythic Chaos' });
         ctx.query.sortKey({ key: 'campaigns', table: 'x_mythic_oracle_char_summary', column: 'active_campaigns', label: 'Mythic Campaigns' });
+        ctx.query.sortKey({ key: 'npcs', table: 'x_mythic_oracle_char_summary', column: 'total_npcs', label: 'Mythic UNE Cast Size' });
     }
 
     function refreshCharSummary(db, charId) {
@@ -276,7 +285,7 @@ export function register(router, ctx) {
         return { id: row.id, msgDigest: row.msg_digest, seq: row.seq, createdAt: row.created_at, ...safeJson(row.data, {}) };
     }
 
-    function saveSnapshot(db, chatId, seq, digest, state) {
+    function saveSnapshot(db, chatId, seq, digest, state, { directed } = {}) {
         if (seq == null || !digest) return;
         const slim = {
             chaos: state.chaos,
@@ -284,9 +293,36 @@ export function register(router, ctx) {
             sceneSummary: state.sceneSummary,
             characters: state.characters,
             threads: state.threads,
+            // false = taken before the Scene Director read this reply (a swipe back to it reruns the Director)
+            ...(typeof directed === 'boolean' ? { directed } : {}),
         };
         db.prepare('INSERT OR REPLACE INTO x_mythic_oracle_snapshots (chat_id, seq, digest, state, created_at) VALUES (?, ?, ?, ?, ?)')
             .run(chatId, seq, digest, JSON.stringify(slim), Date.now());
+    }
+
+    function snapshotFor(db, chatId, seq, digest) {
+        const row = db.prepare('SELECT state FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq = ? AND digest = ?').get(chatId, seq, digest);
+        return row ? safeJson(row.state, null) : null;
+    }
+
+    // The campaign before the reply at seq: its own baseline, else the newest snapshot of an earlier message
+    function snapshotBefore(db, chatId, seq) {
+        const own = snapshotFor(db, chatId, seq, BEFORE_REPLY);
+        if (own) return own;
+        const row = db.prepare('SELECT state FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq < ? AND digest != ? ORDER BY seq DESC, created_at DESC LIMIT 1').get(chatId, seq, BEFORE_REPLY);
+        return row ? safeJson(row.state, null) : null;
+    }
+
+    // Lay a snapshot's campaign fields over the live state (enabled, preset and pending stay as they are)
+    function applySnapshot(cur, snap) {
+        return {
+            ...cur,
+            chaos: snap.chaos ?? cur.chaos,
+            sceneNumber: snap.sceneNumber ?? cur.sceneNumber,
+            sceneSummary: snap.sceneSummary ?? cur.sceneSummary,
+            characters: Array.isArray(snap.characters) ? snap.characters : cur.characters,
+            threads: Array.isArray(snap.threads) ? snap.threads : cur.threads,
+        };
     }
 
     // ---- History formatting helper
@@ -309,22 +345,36 @@ export function register(router, ctx) {
         return params;
     }
 
-    function latestTurnForPrompt(db, chatId, state) {
-        const chat = ctx.prompt.read(db, chatId);
-        const history = chat?.history || [];
-        let lastUser = null;
+    // The newest user message in the stored history and the analyzed turn keyed to its text
+    function latestUserTurn(db, chatId) {
+        const history = ctx.prompt.read(db, chatId)?.history || [];
         for (let i = history.length - 1; i >= 0; i--) {
-            if (history[i].msg?.is_user) { lastUser = history[i]; break; }
+            if (!history[i].msg?.is_user) continue;
+            const digest = digestOf(shownText(history[i].msg));
+            return { entry: history[i], digest, turn: findTurnForDigest(db, chatId, digest) };
         }
-        const digest = lastUser ? digestOf(shownText(lastUser.msg)) : null;
-        const turn = digest ? findTurnForDigest(db, chatId, digest) : null;
+        return { entry: null, digest: null, turn: null };
+    }
+
+    function latestTurnForPrompt(db, chatId, state) {
+        const { turn } = latestUserTurn(db, chatId);
         const pending = state.pending;
         if (!turn && !pending) return null;
         return {
             rolls: [...(turn?.rolls || []), ...(pending?.rolls || [])],
             events: [...(turn?.events || []), ...(pending?.events || [])],
             sceneCheck: pending?.sceneCheck || turn?.sceneCheck || null,
+            strict: !!turn?.strict,
         };
+    }
+
+    function verdictText(db, chatId, state) {
+        const turn = latestTurnForPrompt(db, chatId, state);
+        return formatVerdictBlock(turn, setting(db, 'narrationRules'), { strict: !!turn?.strict });
+    }
+
+    function updateTurnData(db, turnId, data) {
+        db.prepare('UPDATE x_mythic_oracle_turns SET data = ? WHERE id = ?').run(JSON.stringify(data), turnId);
     }
 
     // ---- Dynamic Virtual Lorebook (lore.candidates) & Chat Export (chat.export)
@@ -367,9 +417,46 @@ export function register(router, ctx) {
             const header = { ...rows[0], mythic_oracle: { version: ctx.manifest.version, state, log } };
             return [header, ...rows.slice(1)];
         });
+
+        // Anti-softening audit: reads the finished narrator reply against the locked verdicts.
+        // It never rewrites the reply (answers undefined); it records the finding on the turn,
+        // where the message badge offers a strict regenerate.
+        ctx.hooks.add('reply.final', (text, info) => {
+            const { db, chatId } = info || {};
+            if (info?.surface !== 'chat' || !chatId || info.mode === 'continue' || info.interrupted) return undefined;
+            if (setting(db, 'softeningCheck') === false) return undefined;
+            const state = readState(db, chatId);
+            if (!state.enabled) return undefined;
+            const { turn } = latestUserTurn(db, chatId);
+            const rolls = [...(turn?.rolls || []), ...(state.pending?.rolls || [])];
+            const found = detectSoftening(text, rolls);
+            if (!found.checked) return undefined;
+            db.transaction(() => {
+                const audit = { softened: found.softened, hits: found.hits, mode: info.mode, at: Date.now() };
+                if (turn?.id) {
+                    const data = safeJson(db.prepare('SELECT data FROM x_mythic_oracle_turns WHERE id = ?').get(turn.id)?.data, {});
+                    updateTurnData(db, turn.id, { ...data, audit });
+                }
+                if (found.softened) {
+                    addLog(db, chatId, 'audit', {
+                        hits: found.hits,
+                        summary: `Narrator may have softened a locked No ("${found.hits.join('", "')}")`,
+                    }, turn?.seq ?? null);
+                }
+                reportChat(db, chatId, found.softened ? ['audit', 'log'] : ['audit']);
+            })();
+            return undefined;
+        });
     }
 
-    // ---- Prompt Blocks
+    // ---- Prompt Blocks (both follow the "Prompt injection placement" setting; the verdict lands after the state)
+    function placementFor(db) {
+        const placement = PLACEMENTS.includes(setting(db, 'placement')) ? setting(db, 'placement') : 'at_depth';
+        const role = ROLES.includes(setting(db, 'role')) ? setting(db, 'role') : 'system';
+        const depth = clampInt(setting(db, 'depth'), 0, 20, 0);
+        return { placement, role, depth };
+    }
+
     ctx.prompt.addBlock({
         id: 'state',
         position: 'at_depth',
@@ -379,12 +466,10 @@ export function register(router, ctx) {
             if (!chatId) return '';
             const state = readState(db, chatId);
             if (!state.enabled) return '';
-            const placement = PLACEMENTS.includes(setting(db, 'placement')) ? setting(db, 'placement') : 'at_depth';
+            const { placement, role, depth } = placementFor(db);
             if (placement === 'none') return '';
             const text = formatStateBlock(state);
             if (!text) return '';
-            const role = ROLES.includes(setting(db, 'role')) ? setting(db, 'role') : 'system';
-            const depth = clampInt(setting(db, 'depth'), 0, 20, 0);
             return { text, position: placement, depth, role, order: 90 };
         },
     });
@@ -398,13 +483,11 @@ export function register(router, ctx) {
             if (!chatId) return '';
             const state = readState(db, chatId);
             if (!state.enabled) return '';
-            const placement = PLACEMENTS.includes(setting(db, 'placement')) ? setting(db, 'placement') : 'at_depth';
+            const { placement, role, depth } = placementFor(db);
             if (placement === 'none') return '';
-            const turn = latestTurnForPrompt(db, chatId, state);
-            const text = formatVerdictBlock(turn, setting(db, 'narrationRules'));
+            const text = verdictText(db, chatId, state);
             if (!text) return '';
-            const role = ROLES.includes(setting(db, 'role')) ? setting(db, 'role') : 'system';
-            return { text, position: 'at_depth', depth: 0, role, order: 110 };
+            return { text, position: placement, depth, role, order: 110 };
         },
     });
 
@@ -428,8 +511,7 @@ export function register(router, ctx) {
     });
     ctx.macros.add('mythic_verdict', ({ db, chatId }) => {
         if (!chatId) return '';
-        const s = readState(db, chatId);
-        return formatVerdictBlock(latestTurnForPrompt(db, chatId, s), setting(db, 'narrationRules'));
+        return verdictText(db, chatId, readState(db, chatId));
     });
     ctx.macros.add('mythic_state', ({ db, chatId }) => (chatId ? formatStateBlock(readState(db, chatId)) : ''));
 
@@ -485,9 +567,15 @@ export function register(router, ctx) {
         if (signal?.aborted) return;
         const parsed = parseDirectorOutput(ans.content);
         if (!parsed) throw new Error('Scene Director returned invalid JSON');
+        const lastDigest = digestOf(shownText(lastEntry.msg));
 
         db.transaction(() => {
             if (!ctx.stores.chats.chatExists(db, chatId)) return;
+            // The reader swiped or regenerated while the model was thinking: this pass read a reply
+            // that is no longer the one shown, so it must not write over the live state.
+            const nowHistory = ctx.prompt.read(db, chatId)?.history || [];
+            const nowLast = nowHistory[nowHistory.length - 1];
+            if (!nowLast || nowLast.seq !== lastEntry.seq || digestOf(shownText(nowLast.msg)) !== lastDigest) return;
             const cur = readState(db, chatId);
             const oldChaos = cur.chaos;
             if (parsed.sceneOutcome === 'chaotic') cur.chaos = clampChaos(cur.chaos + 1);
@@ -535,7 +623,7 @@ export function register(router, ctx) {
 
             cur.pending = null;
             writeState(db, chatId, cur);
-            saveSnapshot(db, chatId, lastEntry.seq, digestOf(shownText(lastEntry.msg)), cur);
+            saveSnapshot(db, chatId, lastEntry.seq, lastDigest, cur, { directed: true });
             addLog(db, chatId, 'director', {
                 outcome: parsed.sceneOutcome,
                 chaosBefore: oldChaos,
@@ -548,6 +636,18 @@ export function register(router, ctx) {
     }
 
     // Watch library writes: branch cloning, chat delete rollup, message seq linking & auto Scene Director
+    const directorWanted = (db) => setting(db, 'autoSceneUpdate') !== false;
+    function queueDirector(db, chatId) {
+        return ctx.jobs.run(db, {
+            key: directorKey(chatId),
+            label: 'Mythic Oracle: updating scene',
+            run: async (job) => {
+                job.progress({ note: 'Reviewing turn and Chaos Factor...' });
+                await runDirectorPass(job.db, chatId, { signal: job.signal });
+            },
+        });
+    }
+
     ctx.events.on((records, { db }) => {
         for (const rec of records) {
             // Branch-aware timeline cloning
@@ -556,10 +656,11 @@ export function register(router, ctx) {
                 const branchSeq = rec.branchOf.seq;
                 const srcRow = db.prepare('SELECT * FROM x_mythic_oracle_chats WHERE chat_id = ?').get(srcId);
                 if (srcRow && srcRow.enabled) {
-                    const snap = db.prepare('SELECT state FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1')
-                        .get(srcId, branchSeq);
+                    const snap = db.prepare('SELECT state FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq <= ? AND digest != ? ORDER BY seq DESC, created_at DESC LIMIT 1')
+                        .get(srcId, branchSeq, BEFORE_REPLY);
                     const base = snap ? safeJson(snap.state, null) : readState(db, srcId);
-                    const turns = db.prepare('SELECT msg_digest, seq, data, created_at FROM x_mythic_oracle_turns WHERE chat_id = ? AND (seq IS NULL OR seq <= ?)')
+                    // Only turns linked to a message the branch keeps; unsent analyses stay with the source chat
+                    const turns = db.prepare('SELECT msg_digest, seq, data, created_at FROM x_mythic_oracle_turns WHERE chat_id = ? AND seq IS NOT NULL AND seq <= ?')
                         .all(srcId, branchSeq);
                     for (const newChatId of rec.ids) {
                         db.transaction(() => {
@@ -619,21 +720,13 @@ export function register(router, ctx) {
                             writeState(db, chatId, state);
                             reportChat(db, chatId, ['state']);
                         }
-                        saveSnapshot(db, chatId, seq, digest, state);
+                        saveSnapshot(db, chatId, seq, BEFORE_REPLY, state);
+                        saveSnapshot(db, chatId, seq, digest, state, directorWanted(db) ? { directed: false } : {});
                     }
                 }
             })();
 
-            if (sawAssistantReply && setting(db, 'autoSceneUpdate') !== false) {
-                ctx.jobs.run(db, {
-                    key: directorKey(chatId),
-                    label: 'Mythic Oracle: updating scene',
-                    run: async (job) => {
-                        job.progress({ note: 'Reviewing turn and Chaos Factor...' });
-                        await runDirectorPass(job.db, chatId, { signal: job.signal });
-                    },
-                });
-            }
+            if (sawAssistantReply && directorWanted(db)) queueDirector(db, chatId);
         }
     });
 
@@ -699,12 +792,40 @@ export function register(router, ctx) {
         res.json({ une: generateUneNpc(presetData.une, { rng: cryptoRng }) });
     });
 
+    // Roll a twist for one lorebook entry; optionally queue it into the open chat's next reply
     router.post('/lore/twist', (req, res) => {
-        const presetData = getPresetData(req.db, req.body?.presetId);
-        res.json({
-            meaning: rollMeaning(presetData.eventGeneration, cryptoRng),
-            event: generateRandomEvent({}, presetData, { rng: cryptoRng }),
-        });
+        const b = req.body || {};
+        const entry = b.entry && typeof b.entry === 'object' ? b.entry : {};
+        const keys = (Array.isArray(entry.key) ? entry.key : []).map(k => String(k ?? '').trim()).filter(Boolean).slice(0, 8);
+        const label = String(entry.comment || keys[0] || '').trim().slice(0, 100);
+        const content = String(entry.content || '').replace(/\s+/g, ' ').trim().slice(0, MAX_LORE_TEXT);
+        const chatId = typeof b.chatId === 'string' && b.chatId ? b.chatId : null;
+        if (chatId && !ctx.stores.chats.chatExists(req.db, chatId)) return res.status(404).json({ error: 'Chat not found' });
+        const state = chatId ? readState(req.db, chatId) : null;
+        const presetData = getPresetData(req.db, b.presetId || state?.presetId);
+        const event = generateRandomEvent(state || {}, presetData, { rng: cryptoRng });
+        const meaning = { action: event.action, subject: event.subject, descriptor: event.descriptor };
+        // The twist is about this entry: it names it as the thread and carries its text for the narrator
+        if (label) event.threads = [label, ...event.threads.filter(t => t !== label)];
+        if (label || content) event.lore = `${label}${label && content ? ': ' : ''}${content}`.slice(0, MAX_LORE_TEXT);
+        let queued = false;
+        if (chatId && b.attach === true) {
+            req.db.transaction(() => {
+                const cur = readState(req.db, chatId);
+                if (event.newNpcs?.length) cur.characters.push(...event.newNpcs);
+                const p = cur.pending || { rolls: [], events: [], sceneCheck: null };
+                p.events.push(event);
+                cur.pending = p;
+                writeState(req.db, chatId, cur);
+                addLog(req.db, chatId, 'lore', {
+                    event,
+                    summary: `Lore twist for "${label || 'entry'}": ${meaning.action} + ${meaning.subject} (${event.focus})`,
+                });
+                reportChat(req.db, chatId, ['state', 'log']);
+            })();
+            queued = true;
+        }
+        res.json({ label, meaning, event, queued });
     });
 
     router.post('/chats/:chatId/une/:npcId/promote', ctx.requireChat, (req, res) => {
@@ -758,30 +879,49 @@ export function register(router, ctx) {
 
         const state = readState(req.db, chatId);
         const presetData = getPresetData(req.db, state.presetId);
-        const triggerMode = setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles';
         const prev = data.rolls[idx];
         const nextRoll = rollFateQuestion({ question: prev.question, odds: prev.odds, justification: prev.justification }, state.chaos, {
             fateChart: presetData.fateChart,
-            eventTrigger: triggerMode,
+            eventTrigger: triggerMode(req.db),
             rng: cryptoRng,
         });
         data.rolls[idx] = nextRoll;
+        delete data.audit; // the old audit judged a reply to the old verdict
         let newEvent = null;
         if (nextRoll.randomEventTriggered) {
             newEvent = generateRandomEvent(state, presetData, { rng: cryptoRng });
             data.events = [...(data.events || []), newEvent];
         }
+        // Only the newest turn may change the live campaign; rerolling an old turn rewrites that turn's
+        // record (shown at its message) but leaves the present alone, so time travel and now stay consistent.
+        const { turn: latest } = latestUserTurn(req.db, chatId);
+        const isLatest = row.seq == null || latest?.id === turnId;
         req.db.transaction(() => {
-            req.db.prepare('UPDATE x_mythic_oracle_turns SET data = ? WHERE id = ?').run(JSON.stringify(data), turnId);
-            if (newEvent?.newNpcs?.length) {
+            updateTurnData(req.db, turnId, data);
+            if (isLatest && newEvent?.newNpcs?.length) {
                 const cur = readState(req.db, chatId);
                 cur.characters.push(...newEvent.newNpcs);
                 writeState(req.db, chatId, cur);
             }
-            addLog(req.db, chatId, 'reroll', { roll: nextRoll, summary: `Rerolled "${nextRoll.question}": ${prev.outcome} -> ${nextRoll.outcome} (d100=${nextRoll.roll})` }, row.seq);
+            addLog(req.db, chatId, 'reroll', { roll: nextRoll, summary: `Rerolled "${nextRoll.question}": ${prev.outcome} -> ${nextRoll.outcome} (d100=${nextRoll.roll})${isLatest ? '' : ' (past turn, live state unchanged)'}` }, row.seq);
             reportChat(req.db, chatId, ['state', 'log']);
         })();
-        res.json({ roll: nextRoll, event: newEvent });
+        res.json({ roll: nextRoll, event: newEvent, appliedToLive: isLatest });
+    });
+
+    // After a softened draft: make the verdict block demand the full failure on the next regenerate
+    router.post('/chats/:chatId/turns/:turnId/strict', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const turnId = Number.parseInt(req.params.turnId, 10);
+        const row = req.db.prepare('SELECT id, seq, data FROM x_mythic_oracle_turns WHERE id = ? AND chat_id = ?').get(turnId, chatId);
+        if (!row) return res.status(404).json({ error: 'Turn not found' });
+        const data = safeJson(row.data, {});
+        data.strict = req.body?.on !== false;
+        req.db.transaction(() => {
+            updateTurnData(req.db, turnId, data);
+            reportChat(req.db, chatId, ['audit']);
+        })();
+        res.json({ strict: data.strict });
     });
 
     router.patch('/chats/:chatId/turns/:turnId/rolls/:rollIdx/override', ctx.requireChat, (req, res) => {
@@ -796,8 +936,9 @@ export function register(router, ctx) {
         if (!Array.isArray(data.rolls) || idx < 0 || idx >= data.rolls.length) return res.status(400).json({ error: 'Invalid roll index' });
         const prev = data.rolls[idx].outcome;
         data.rolls[idx] = { ...data.rolls[idx], outcome, exceptional: outcome.startsWith('Exceptional'), overridden: true };
+        delete data.audit;
         req.db.transaction(() => {
-            req.db.prepare('UPDATE x_mythic_oracle_turns SET data = ? WHERE id = ?').run(JSON.stringify(data), turnId);
+            updateTurnData(req.db, turnId, data);
             addLog(req.db, chatId, 'override', { summary: `Overrode "${data.rolls[idx].question}": ${prev} -> ${outcome}` }, row.seq);
             reportChat(req.db, chatId, ['state', 'log']);
         })();
@@ -810,13 +951,17 @@ export function register(router, ctx) {
 
     router.get('/presets/:id', (req, res) => {
         const id = req.params.id;
-        if (BUILTIN_PRESETS[id]) return res.json({ preset: BUILTIN_PRESETS[id] });
+        // Answer the resolved tables, so the editor and an export always carry every table
+        if (BUILTIN_PRESETS[id]) {
+            const p = BUILTIN_PRESETS[id];
+            return res.json({ preset: { id: p.id, name: p.name, description: p.description, builtIn: true, data: resolvePresetData(p.data) } });
+        }
         const row = req.db.prepare('SELECT * FROM x_mythic_oracle_presets WHERE id = ?').get(id);
         if (!row) return res.status(404).json({ error: 'Preset not found' });
         res.json({
             preset: {
                 id: row.id, name: row.name, description: row.description,
-                builtIn: false, data: safeJson(row.data, {}),
+                builtIn: false, data: resolvePresetData(safeJson(row.data, {})),
             },
         });
     });
@@ -828,7 +973,18 @@ export function register(router, ctx) {
         const now = Date.now();
         req.db.prepare('INSERT INTO x_mythic_oracle_presets (id, name, description, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
             .run(id, check.preset.name, check.preset.description, JSON.stringify(check.preset.data), now, now);
-        res.status(201).json({ id, preset: { id, ...check.preset, builtIn: false } });
+        res.status(201).json({ id, preset: { id, ...check.preset, builtIn: false }, warnings: check.warnings });
+    });
+
+    router.put('/presets/:id', (req, res) => {
+        const id = req.params.id;
+        if (BUILTIN_PRESETS[id]) return res.status(400).json({ error: 'Built-in presets are read-only; save a copy instead' });
+        const check = validatePreset(req.body);
+        if (!check.ok) return res.status(400).json({ error: check.error });
+        const info = req.db.prepare('UPDATE x_mythic_oracle_presets SET name = ?, description = ?, data = ?, updated_at = ? WHERE id = ?')
+            .run(check.preset.name, check.preset.description, JSON.stringify(check.preset.data), Date.now(), id);
+        if (!info.changes) return res.status(404).json({ error: 'Preset not found' });
+        res.json({ id, preset: { id, ...check.preset, builtIn: false }, warnings: check.warnings });
     });
 
     router.delete('/presets/:id', (req, res) => {
@@ -852,7 +1008,8 @@ export function register(router, ctx) {
             settings: {
                 autoAnalyze: setting(req.db, 'autoAnalyze') !== false,
                 autoSceneUpdate: setting(req.db, 'autoSceneUpdate') !== false,
-                eventTrigger: setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles',
+                eventTrigger: triggerMode(req.db),
+                softeningCheck: setting(req.db, 'softeningCheck') !== false,
             },
         });
     });
@@ -879,7 +1036,7 @@ export function register(router, ctx) {
     // ---- Before-send automatic Fate Analyzer + real d100 rolls
     router.post('/chats/:chatId/analyze', ctx.requireChat, async (req, res) => {
         const chatId = req.params.chatId;
-        const text = String(req.body?.text || '').trim();
+        const text = String(req.body?.text || '').trim().slice(0, MAX_PLAYER_TEXT);
         if (!text) return res.json({ skipped: true });
 
         const state = readState(req.db, chatId);
@@ -916,7 +1073,6 @@ export function register(router, ctx) {
         }
 
         const analysis = parseAnalyzerOutput(ans.content, maxQuestions);
-        const triggerMode = setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles';
         const rolls = [];
         const events = [];
         const spawnedNpcs = [];
@@ -924,7 +1080,7 @@ export function register(router, ctx) {
         for (const q of analysis.questions) {
             const r = rollFateQuestion(q, state.chaos, {
                 fateChart: presetData.fateChart,
-                eventTrigger: triggerMode,
+                eventTrigger: triggerMode(req.db),
                 rng: cryptoRng,
             });
             rolls.push(r);
@@ -966,16 +1122,15 @@ export function register(router, ctx) {
     // ---- Manual Ask Fate
     router.post('/chats/:chatId/fate', ctx.requireChat, (req, res) => {
         const chatId = req.params.chatId;
-        const question = String(req.body?.question || '').trim();
+        const question = String(req.body?.question || '').trim().slice(0, MAX_QUESTION);
         if (!question) return res.status(400).json({ error: 'Question is required' });
         const attach = req.body?.attachToNext !== false;
         const state = readState(req.db, chatId);
         const presetData = getPresetData(req.db, state.presetId);
-        const triggerMode = setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles';
 
         const roll = rollFateQuestion({ question, odds: req.body?.odds || '50/50' }, state.chaos, {
             fateChart: presetData.fateChart,
-            eventTrigger: triggerMode,
+            eventTrigger: triggerMode(req.db),
             rng: cryptoRng,
         });
         let event = null;
@@ -1172,15 +1327,43 @@ export function register(router, ctx) {
     // ---- Manual Scene Director trigger
     router.post('/chats/:chatId/director', ctx.requireChat, (req, res) => {
         const chatId = req.params.chatId;
-        const job = ctx.jobs.run(req.db, {
-            key: directorKey(chatId),
-            label: 'Mythic Oracle: updating scene',
-            run: async (j) => {
-                j.progress({ note: 'Reviewing turn and Chaos Factor...' });
-                await runDirectorPass(j.db, chatId, { signal: j.signal });
-            },
-        });
-        res.json({ queued: true, jobId: job.id });
+        const job = queueDirector(req.db, chatId);
+        res.json({ queued: true, jobId: job?.id ?? null });
+    });
+
+    // ---- Swipe / regenerate sync: the campaign follows the reply that is shown.
+    // Each reply text has its own snapshot (keyed by seq + digest of the shown text). Picking an
+    // alternate restores that alternate's snapshot; a newly generated one starts from the state before
+    // the reply (the snapshot of an earlier message) and gets its own Scene Director pass.
+    router.post('/chats/:chatId/swipe-sync', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const state = readState(req.db, chatId);
+        if (!state.enabled) return res.json({ synced: false, reason: 'disabled' });
+        const history = ctx.prompt.read(req.db, chatId)?.history || [];
+        const last = history[history.length - 1];
+        const want = Number.isInteger(req.body?.seq) ? req.body.seq : null;
+        if (!last || last.msg?.is_user || (want !== null && last.seq !== want)) {
+            return res.json({ synced: false, reason: 'not-latest-reply' });
+        }
+        const digest = digestOf(shownText(last.msg));
+        const own = snapshotFor(req.db, chatId, last.seq, digest);
+        const base = own || snapshotBefore(req.db, chatId, last.seq);
+        if (!base) return res.json({ synced: false, reason: 'no-snapshot' });
+        const needsDirector = directorWanted(req.db) && (!own || own.directed === false);
+        const next = req.db.transaction(() => {
+            const cur = applySnapshot(readState(req.db, chatId), base);
+            writeState(req.db, chatId, cur);
+            if (!own) saveSnapshot(req.db, chatId, last.seq, digest, cur, directorWanted(req.db) ? { directed: false } : {});
+            addLog(req.db, chatId, 'swipe', {
+                summary: own
+                    ? `Reply #${last.seq} alternate shown: campaign restored (Chaos ${cur.chaos})`
+                    : `New reply #${last.seq}: campaign reset to before the reply (Chaos ${cur.chaos})`,
+            }, last.seq);
+            reportChat(req.db, chatId, ['state', 'log']);
+            return cur;
+        })();
+        const job = needsDirector ? queueDirector(req.db, chatId) : null;
+        res.json({ synced: true, restored: own ? 'alternate' : 'before-reply', directorQueued: !!job, state: next });
     });
 
     // ---- Clear pending manual rolls
@@ -1200,8 +1383,8 @@ export function register(router, ctx) {
         const chatId = req.params.chatId;
         const seq = Number.parseInt(req.params.seq, 10);
         if (!Number.isFinite(seq) || seq < 0) return res.status(400).json({ error: 'Invalid seq' });
-        const snap = req.db.prepare('SELECT seq, state, created_at FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1')
-            .get(chatId, seq);
+        const snap = req.db.prepare('SELECT seq, state, created_at FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq <= ? AND digest != ? ORDER BY seq DESC, created_at DESC LIMIT 1')
+            .get(chatId, seq, BEFORE_REPLY);
         const turn = req.db.prepare('SELECT id, msg_digest, seq, data, created_at FROM x_mythic_oracle_turns WHERE chat_id = ? AND seq = ? ORDER BY id DESC LIMIT 1')
             .get(chatId, seq);
         res.json({

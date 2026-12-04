@@ -36,7 +36,15 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
     let chatId = null;
     let data = null;
     let activeTab = 'oracle';
-    let busy = false;
+    // Clicks made while a write is in flight queue behind it instead of being dropped
+    let chain = Promise.resolve();
+    let inFlight = 0;
+    function serial(fn) {
+        inFlight++;
+        const run = chain.then(fn);
+        chain = run.catch(() => {}).finally(() => { inFlight--; paint(); });
+        return run;
+    }
 
     const follow = ctx.chats.follow({
         read: (id) => call(`/chats/${encodeURIComponent(id)}`),
@@ -59,37 +67,37 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
         pollMs: 1800,
     });
 
-    async function patchState(patch) {
-        if (!chatId || busy) return;
-        busy = true;
-        try {
-            const res = await call(`/chats/${encodeURIComponent(chatId)}`, 'PATCH', patch);
-            if (data) data.state = res.state;
-            onStateChanged(chatId, data);
-            paint();
-        } catch (e) {
-            CoreAPI.showToast(`Mythic Oracle: ${e.message}`, 'error');
-        } finally {
-            busy = false;
-        }
+    // Each write is sent to the chat it was made for, even if the window follows another chat by the time it runs
+    function patchState(patch) {
+        const target = chatId;
+        if (!target) return Promise.resolve();
+        return serial(async () => {
+            try {
+                const res = await call(`/chats/${encodeURIComponent(target)}`, 'PATCH', patch);
+                if (target !== chatId) return;
+                if (data) data.state = res.state;
+                onStateChanged(target, data);
+            } catch (e) {
+                CoreAPI.showToast(`Mythic Oracle: ${e.message}`, 'error');
+            }
+        });
     }
 
-    async function runPost(subpath, body = {}, toastFn = null) {
-        if (!chatId || busy) return null;
-        busy = true;
+    function runPost(subpath, body = {}, toastFn = null) {
+        const target = chatId;
+        if (!target) return Promise.resolve(null);
         paint();
-        try {
-            const res = await call(`/chats/${encodeURIComponent(chatId)}${subpath}`, 'POST', body);
-            if (toastFn) toastFn(res);
-            await follow.reload();
-            return res;
-        } catch (e) {
-            CoreAPI.showToast(`Mythic Oracle: ${e.message}`, 'error');
-            return null;
-        } finally {
-            busy = false;
-            paint();
-        }
+        return serial(async () => {
+            try {
+                const res = await call(`/chats/${encodeURIComponent(target)}${subpath}`, 'POST', body);
+                if (toastFn) toastFn(res);
+                if (target === chatId) await follow.reload();
+                return res;
+            } catch (e) {
+                CoreAPI.showToast(`Mythic Oracle: ${e.message}`, 'error');
+                return null;
+            }
+        });
     }
 
     function paint() {
@@ -117,7 +125,7 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
         }
 
         const s = data.state;
-        const workingBadge = data.working || busy
+        const workingBadge = data.working || inFlight > 0
             ? '<span class="mo-pill is-busy"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Working</span>'
             : '';
         topEl.innerHTML = `
@@ -193,7 +201,7 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
                     <select class="cl-select-fluid" data-mo-fate-odds>
                         ${ODDS_LIST.map(o => `<option value="${esc(o)}"${o === '50/50' ? ' selected' : ''}>${esc(o)}</option>`).join('')}
                     </select>
-                    <button type="button" class="cl-cwin-btn-text is-primary" data-mo-fate-go ${busy ? 'disabled' : ''}>
+                    <button type="button" class="cl-cwin-btn-text is-primary" data-mo-fate-go>
                         <i class="fa-solid fa-dice-d20" aria-hidden="true"></i> Roll
                     </button>
                 </div>
@@ -202,12 +210,12 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
             <div class="mo-card">
                 <div class="mo-card-head"><span>GM Tools</span></div>
                 <div class="mo-actions-grid">
-                    <button type="button" class="cl-cwin-btn-text" data-mo-act="scene-check" ${busy ? 'disabled' : ''}><i class="fa-solid fa-clapperboard" aria-hidden="true"></i> New Scene Check</button>
-                    <button type="button" class="cl-cwin-btn-text" data-mo-act="event" ${busy ? 'disabled' : ''}><i class="fa-solid fa-bolt" aria-hidden="true"></i> Random Event</button>
-                    <button type="button" class="cl-cwin-btn-text" data-mo-act="meaning" ${busy ? 'disabled' : ''}><i class="fa-solid fa-sparkles" aria-hidden="true"></i> Roll Meaning</button>
-                    <button type="button" class="cl-cwin-btn-text" data-mo-act="director" ${busy ? 'disabled' : ''}><i class="fa-solid fa-rotate" aria-hidden="true"></i> Update Scene</button>
+                    <button type="button" class="cl-cwin-btn-text" data-mo-act="scene-check"><i class="fa-solid fa-clapperboard" aria-hidden="true"></i> New Scene Check</button>
+                    <button type="button" class="cl-cwin-btn-text" data-mo-act="event"><i class="fa-solid fa-bolt" aria-hidden="true"></i> Random Event</button>
+                    <button type="button" class="cl-cwin-btn-text" data-mo-act="meaning"><i class="fa-solid fa-shuffle" aria-hidden="true"></i> Roll Meaning</button>
+                    <button type="button" class="cl-cwin-btn-text" data-mo-act="director"><i class="fa-solid fa-list-check" aria-hidden="true"></i> Update Scene</button>
                 </div>
-                <button type="button" class="cl-cwin-btn-text" data-mo-act="init-scene" ${busy ? 'disabled' : ''}><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Initialize Scene from Chat History</button>
+                <button type="button" class="cl-cwin-btn-text" data-mo-act="init-scene"><i class="fa-solid fa-flag-checkered" aria-hidden="true"></i> Initialize Scene from Chat History</button>
             </div>
 
             <div class="mo-card">
@@ -218,9 +226,14 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
         const oddsSel = paneEl.querySelector('[data-mo-fate-odds]');
         CoreAPI.initCustomSelect?.(oddsSel);
 
-        paneEl.querySelector('[data-mo-clear-pending]')?.addEventListener('click', async () => {
-            await call(`/chats/${encodeURIComponent(chatId)}/pending`, 'DELETE');
-            await follow.reload();
+        paneEl.querySelector('[data-mo-clear-pending]')?.addEventListener('click', () => {
+            const target = chatId;
+            void serial(async () => {
+                try {
+                    await call(`/chats/${encodeURIComponent(target)}/pending`, 'DELETE');
+                    if (target === chatId) await follow.reload();
+                } catch (e) { CoreAPI.showToast(`Mythic Oracle: ${e.message}`, 'error'); }
+            });
         });
         for (const pip of paneEl.querySelectorAll('[data-mo-chaos]')) {
             pip.addEventListener('click', () => void patchState({ chaos: Number(pip.dataset.moChaos) }));
@@ -266,7 +279,7 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
         paneEl.innerHTML = `
             <div class="mo-inline-form">
                 <input type="text" class="glass-input" data-mo-npc-name placeholder="NPC name (blank = auto UNE)...">
-                <button type="button" class="cl-cwin-btn-text is-primary" data-mo-roll-une ${busy ? 'disabled' : ''}>
+                <button type="button" class="cl-cwin-btn-text is-primary" data-mo-roll-une>
                     <i class="fa-solid fa-user-plus" aria-hidden="true"></i> Roll UNE
                 </button>
             </div>

@@ -117,6 +117,30 @@ test('mythic-oracle: real headless Sigma server + client host e2e', async () => 
         assert.equal(twist.status, 200);
         assert.ok(twist.body.meaning?.action && twist.body.meaning?.subject && twist.body.event?.focus);
 
+        // 8a. v0.3.0 on real Sigma: swipe sync over a real appendSwipe, preset editor PUT, lore twist queued, npcs sort key
+        const { appendSwipe } = await import(pathToFileURL(path.join(sigmaRoot, 'server/db/chats-store.js')).href);
+        const msgs = (await sigma.session.api(`/chats/${chatId}`)).body.messages || [];
+        const lastSeq = msgs.length ? (msgs[msgs.length - 1].seq ?? msgs.length - 1) : null;
+        assert.ok(Number.isInteger(lastSeq), `could not find last message seq: ${JSON.stringify(msgs.slice(-1))}`);
+        appendSwipe(sigma.db(), chatId, lastSeq, 'Alternate: the lock stays shut and an alarm wails.');
+        await new Promise((r) => setTimeout(r, 50));
+        const synced = await ext(`/chats/${chatId}/swipe-sync`, 'POST', { seq: lastSeq });
+        assert.equal(synced.status, 200, `swipe-sync failed: ${JSON.stringify(synced.body)}`);
+        assert.equal(synced.body.synced, true, `swipe-sync did not sync: ${JSON.stringify(synced.body)}`);
+
+        const classicFull = await ext('/presets/classic');
+        assert.equal(Object.keys(classicFull.body.preset.data.fateChart).length, 9);
+        const made = await ext('/presets', 'POST', { name: 'E2E Pirates', data: { une: { moods: ['salty'] } } });
+        assert.equal(made.status, 201, `preset create failed: ${JSON.stringify(made.body)}`);
+        const edited = await ext(`/presets/${made.body.id}`, 'PUT', { name: 'E2E Pirates 2', data: { une: { moods: ['briny'] } } });
+        assert.equal(edited.status, 200, `preset PUT failed: ${JSON.stringify(edited.body)}`);
+
+        const loreTwist = await ext('/lore/twist', 'POST', { entry: { comment: 'Sunken Spire', key: ['spire'], content: 'A tower under the sea.' }, chatId, attach: true });
+        assert.equal(loreTwist.status, 200);
+        assert.equal(loreTwist.body.queued, true);
+        const promptAfterTwist = JSON.stringify((await sigma.session.api(`/chats/${chatId}/prompt`)).body);
+        assert.match(promptAfterTwist, /Twist on this lore: Sunken Spire/, 'queued lore twist should reach the real prompt');
+
         // 8b. Verify every client ES module and stylesheet is actually served over HTTP /ext/mythic-oracle/*
         // (page.boot() uses Node file:// imports, which would miss sibling-folder 404s like ../shared/*)
         const visited = new Set();
@@ -166,6 +190,14 @@ test('mythic-oracle: real headless Sigma server + client host e2e', async () => 
         await page.enable('mythic-oracle', true);
         const windowsOn = page.host.getChatWindows ? page.host.getChatWindows() : [];
         assert.ok(windowsOn.some((w) => w.extId === 'mythic-oracle'), 'chat window should re-register on re-enable');
+
+        // Lore twist lives on lorebook entries, the oracle toggle on chat cards
+        assert.equal(typeof page.host.actionsFor, 'function', 'kit page host must expose actionsFor');
+        const loreIds = page.host.actionsFor('lore', { world: 'W', uid: 1, entry: { comment: 'x', key: [], content: '' }, chatId }).map((a) => a.id);
+        assert.ok(loreIds.some((id) => String(id).includes('roll-twist')), `lore actions: ${JSON.stringify(loreIds)}`);
+        const cardIds = page.host.actionsFor('chatCard', { chatId, charId: char.id }).map((a) => a.id);
+        assert.ok(cardIds.some((id) => String(id).includes('toggle-oracle')), `chatCard actions: ${JSON.stringify(cardIds)}`);
+        assert.ok(!page.host.actionsFor('chatCard', { chatId: null, charId: char.id }).some((a) => String(a.id).includes('toggle-oracle')), 'toggle needs a chat');
     } finally {
         if (page) page.close();
         sigma.close();
