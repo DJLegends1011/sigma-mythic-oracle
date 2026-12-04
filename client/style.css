@@ -305,3 +305,15 @@
 .mo-at-pills { display: flex; gap: var(--space-xs); margin-bottom: var(--space-xs); }
 .mo-at-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-sm); font-size: var(--font-xs); }
 .mo-at-cols ul { margin: 4px 0 0; padding-left: 16px; }
+
+/* Interactive reroll / override bar on message badges */
+.mo-roll-tools { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+
+/* Full-screen Mythic Atlas (shell.view) */
+.mo-atlas { display: flex; flex-direction: column; gap: var(--space-md); padding: var(--space-md); max-width: 1200px; margin: 0 auto; }
+.mo-atlas-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--space-sm); }
+.mo-atlas-head h2 { margin: 0 0 4px; font-size: var(--font-lg, 1.25rem); }
+.mo-atlas-head p { margin: 0; }
+.mo-atlas-body { display: flex; flex-direction: column; gap: var(--space-md); }
+.mo-atlas-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-sm); }
+.mo-builder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--space-sm); }

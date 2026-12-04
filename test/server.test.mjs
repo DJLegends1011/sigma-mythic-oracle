@@ -12,7 +12,8 @@ function makeHarness({ llmReply = '{}' } = {}) {
     db.pragma('foreign_keys = ON');
     // Minimal Sigma core tables needed for FK cascade testing
     db.exec(`
-        CREATE TABLE chats (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE characters (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE chats (id TEXT PRIMARY KEY, char_id TEXT REFERENCES characters(id) ON DELETE CASCADE, name TEXT);
         CREATE TABLE chat_messages (
             chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
             seq INTEGER NOT NULL,
@@ -34,6 +35,9 @@ function makeHarness({ llmReply = '{}' } = {}) {
     const blocks = new Map();
     const macros = new Map();
     const sources = new Map();
+    const pipelines = new Map();
+    const queryDoors = { projections: [], ruleFields: [], sortKeys: [] };
+    const worldEntries = [];
     const eventListeners = [];
     const jobs = [];
     const reports = [];
@@ -70,13 +74,36 @@ function makeHarness({ llmReply = '{}' } = {}) {
             return next();
         },
         messages: { shown: (m) => m?.mes || '', digest },
+        query: {
+            projection: (s) => queryDoors.projections.push(s),
+            ruleField: (s) => queryDoors.ruleFields.push(s),
+            sortKey: (s) => queryDoors.sortKeys.push(s),
+        },
+        hooks: {
+            add: (name, fn) => { pipelines.set(name, fn); return () => pipelines.delete(name); },
+        },
         stores: {
             chats: {
                 chatExists: (d, id) => !!d.prepare('SELECT 1 FROM chats WHERE id = ?').get(id),
+                getChatRow: (d, id) => d.prepare('SELECT * FROM chats WHERE id = ?').get(id) || null,
+                listChatsForChar: (d, charId) => d.prepare('SELECT * FROM chats WHERE char_id = ?').all(charId),
+            },
+            worldLinks: {
+                ensureWorld: () => {},
+                headWorldFor: () => null,
+                applyWorldsFor: () => {},
+            },
+            worlds: {
+                createWorldEntry: (_d, worldName, entry) => {
+                    const rec = { worldName, uid: worldEntries.length + 1, ...entry };
+                    worldEntries.push(rec);
+                    return rec;
+                },
             },
         },
         prompt: {
             addBlock: (spec) => { blocks.set(spec.id, spec); return () => blocks.delete(spec.id); },
+            names: () => ({ charName: 'Lyra', userName: 'Hero' }),
             read: (d, chatId) => {
                 const rows = d.prepare('SELECT seq, is_user, mes FROM chat_messages WHERE chat_id = ? ORDER BY seq ASC').all(chatId);
                 return {
@@ -142,15 +169,16 @@ function makeHarness({ llmReply = '{}' } = {}) {
     }
 
     return {
-        db, invoke, blocks, macros, sources, eventListeners, jobs, reports,
+        db, invoke, blocks, macros, sources, pipelines, queryDoors, worldEntries, eventListeners, jobs, reports,
         setLlmReply: (fn) => { llmReplyFn = typeof fn === 'function' ? fn : () => fn; },
         getLlmCalls: () => llmCalls,
     };
 }
 
-test('Full Mythic Oracle server lifecycle: state, fate, analyze cache, prompt blocks, macros, assistant source, director job, FK cascade', async () => {
+test('Full Mythic Oracle v0.2.0 server lifecycle: state, fate, analyze cache, query doors, virtual lorebook, branch cloning, lore promotion, reroll/override, chat.export, FK cascade', async () => {
     const h = makeHarness();
-    h.db.prepare('INSERT INTO chats (id, name) VALUES (?, ?)').run('c1', 'Tavern');
+    h.db.prepare('INSERT INTO characters (id, name) VALUES (?, ?)').run('char1', 'Lyra');
+    h.db.prepare('INSERT INTO chats (id, char_id, name) VALUES (?, ?, ?)').run('c1', 'char1', 'Tavern');
     h.db.prepare('INSERT INTO chat_messages (chat_id, seq, is_user, mes) VALUES (?, ?, ?, ?)').run('c1', 0, 0, 'A storm rages outside the tavern.');
 
     // 1. Enable chat & update chaos
@@ -216,13 +244,58 @@ test('Full Mythic Oracle server lifecycle: state, fate, analyze cache, prompt bl
     assert.equal(at1.body.turn.rolls.length, 1);
     assert.ok(at1.body.snapshot?.state);
 
-    // 6. Custom preset CRUD
+    // 6. Library query doors & character summary rollup
+    assert.equal(h.queryDoors.projections.length, 3);
+    assert.equal(h.queryDoors.ruleFields.length, 3);
+    assert.equal(h.queryDoors.sortKeys.length, 2);
+    const summaryRow = h.db.prepare('SELECT * FROM x_mythic_oracle_char_summary WHERE char_id = ?').get('char1');
+    assert.equal(summaryRow.active_campaigns, 1);
+    assert.equal(summaryRow.max_chaos, 7);
+
+    // 7. Virtual Lorebook (lore.candidates) & Chat Export (chat.export)
+    const loreBooks = h.pipelines.get('lore.candidates')([], { db: h.db, chatId: 'c1' });
+    assert.equal(loreBooks.length, 1);
+    assert.equal(loreBooks[0].name, 'ext:mythic-oracle:cast');
+    assert.ok(Object.values(loreBooks[0].data.entries).some(e => e.comment.includes('Bram the Guard')));
+
+    const exported = h.pipelines.get('chat.export')([{ user_name: 'Hero' }, { mes: 'Hi' }], { db: h.db, chatId: 'c1' });
+    assert.equal(exported[0].mythic_oracle.state.chaos, 7);
+
+    // 8. Promote UNE NPC to real Sigma Lorebook + Atlas + Character Campaigns
+    const bram = after.body.state.characters.find(c => c.name === 'Bram the Guard');
+    const prom = await h.invoke('post', `/chats/c1/une/${bram.id}/promote`, {});
+    assert.equal(prom.status, 200);
+    assert.equal(h.worldEntries.length, 1);
+    const atlas = await h.invoke('get', '/atlas');
+    assert.equal(atlas.body.campaigns.length, 1);
+    assert.ok(atlas.body.codex.some(c => c.name === 'Bram the Guard'));
+    const charCamps = await h.invoke('get', '/characters/char1/campaigns');
+    assert.equal(charCamps.body.campaigns.length, 1);
+
+    // 9. Live Fate Reroll & Outcome Override on saved turn
+    const turnId = at1.body.turn.id;
+    const rerolled = await h.invoke('post', `/chats/c1/turns/${turnId}/rolls/0/reroll`, {});
+    assert.equal(rerolled.status, 200);
+    const ovr = await h.invoke('patch', `/chats/c1/turns/${turnId}/rolls/0/override`, { outcome: 'Exceptional No' });
+    assert.equal(ovr.status, 200);
+    assert.equal(ovr.body.roll.outcome, 'Exceptional No');
+
+    // 10. Branch-aware timeline cloning from seq 1 (where Chaos was 6, before seq 2's Director bumped it to 7!)
+    h.db.prepare('INSERT INTO chats (id, char_id, name) VALUES (?, ?, ?)').run('c2', 'char1', 'Tavern Branch');
+    h.eventListeners[0]([{ entity: 'chat', op: 'created', ids: ['c2'], branchOf: { chatId: 'c1', seq: 1, messageId: 1 } }], { db: h.db });
+    const branched = await h.invoke('get', '/chats/c2');
+    assert.equal(branched.body.state.enabled, true);
+    assert.equal(branched.body.state.chaos, 6); // inherited exact snapshot at seq 1!
+    assert.equal(branched.body.turns.length, 1);
+    h.db.prepare('DELETE FROM chats WHERE id = ?').run('c2');
+
+    // 11. Custom preset CRUD
     const created = await h.invoke('post', '/presets', { name: 'Wasteland', description: 'Post-apoc', data: {} });
     assert.equal(created.status, 201);
     const del = await h.invoke('delete', `/presets/${created.body.id}`);
     assert.equal(del.status, 200);
 
-    // 7. FK Cascade: deleting message seq 2 deletes its snapshot; deleting chat cleans up all rows
+    // 12. FK Cascade: deleting message seq 2 deletes its snapshot; deleting chat cleans up all rows
     h.db.prepare('DELETE FROM chat_messages WHERE chat_id = ? AND seq = ?').run('c1', 2);
     const snap2 = h.db.prepare('SELECT * FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq = 2').all('c1');
     assert.equal(snap2.length, 0);

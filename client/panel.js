@@ -277,6 +277,7 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
                         <span class="mo-npc-name">${esc(c.name)} <span class="mo-pill">${esc(c.type || 'NPC')}</span></span>
                         <div class="mo-npc-actions">
                             <button type="button" class="cl-cwin-btn-text" data-mo-npc-toggle="${idx}" title="Toggle active"><i class="fa-solid ${c.active === false ? 'fa-eye-slash' : 'fa-eye'}" aria-hidden="true"></i></button>
+                            <button type="button" class="cl-cwin-btn-text" data-mo-npc-promote="${idx}" title="Promote to Lorebook Entry"><i class="fa-solid fa-book-bookmark" aria-hidden="true"></i></button>
                             <button type="button" class="cl-cwin-btn-text" data-mo-npc-compose="${idx}" title="Mention in composer"><i class="fa-solid fa-comment-dots" aria-hidden="true"></i></button>
                             <button type="button" class="cl-cwin-btn-text is-danger" data-mo-npc-del="${idx}" title="Remove"><i class="fa-solid fa-trash" aria-hidden="true"></i></button>
                         </div>
@@ -300,6 +301,15 @@ export function mountOraclePanel(bodyEl, ctx, { dialogs, onStateChanged = () => 
                 const idx = Number(btn.dataset.moNpcToggle);
                 const next = chars.map((c, i) => (i === idx ? { ...c, active: c.active === false } : c));
                 void patchState({ characters: next });
+            });
+        }
+        for (const btn of paneEl.querySelectorAll('[data-mo-npc-promote]')) {
+            btn.addEventListener('click', () => {
+                const c = chars[Number(btn.dataset.moNpcPromote)];
+                if (!c?.id) return;
+                void runPost(`/une/${encodeURIComponent(c.id)}/promote`, {}, (r) => {
+                    CoreAPI.showToast(`Promoted ${c.name} to lorebook "${r.worldName}"`, 'success', 4000);
+                });
             });
         }
         for (const btn of paneEl.querySelectorAll('[data-mo-npc-compose]')) {

@@ -18,6 +18,18 @@ const TURNS_MAX = 150;
 const PLACEMENTS = ['pre_history', 'post_history', 'at_depth', 'none'];
 const ROLES = ['system', 'user', 'assistant'];
 const EFFORTS = ['low', 'medium', 'high'];
+const VALID_OUTCOMES = ['Exceptional Yes', 'Yes', 'No', 'Exceptional No'];
+
+function keywordsFromText(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return [];
+    const keys = [raw];
+    const words = raw.split(/[^a-zA-Z0-9'-]+/).filter(w => w.length >= 4);
+    for (const w of words.slice(0, 4)) {
+        if (!keys.some(k => k.toLowerCase() === w.toLowerCase())) keys.push(w);
+    }
+    return keys;
+}
 
 const clampInt = (v, lo, hi, dflt) => {
     const n = Number.parseInt(v, 10);
@@ -77,6 +89,14 @@ export const migrations = [
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     );`,
+    // Migration 2: per-character campaign rollup powering ctx.query doors & library card badges
+    `CREATE TABLE x_mythic_oracle_char_summary (
+        char_id TEXT PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+        active_campaigns INTEGER NOT NULL DEFAULT 0,
+        max_chaos INTEGER NOT NULL DEFAULT 0,
+        total_npcs INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+    );`,
 ];
 
 export function register(router, ctx) {
@@ -87,6 +107,52 @@ export function register(router, ctx) {
     const reportChat = (db, chatId, fields = ['state']) => {
         ctx.report(db, { entity: 'chat', op: 'updated', ids: [chatId], fields: fields.map(f => `${ID}.${f}`) });
     };
+
+    // ---- Library Query Doors (projections, advanced filter rules, sort keys)
+    if (ctx.query) {
+        ctx.query.projection({ key: 'chaos', table: 'x_mythic_oracle_char_summary', column: 'max_chaos' });
+        ctx.query.projection({ key: 'campaigns', table: 'x_mythic_oracle_char_summary', column: 'active_campaigns' });
+        ctx.query.projection({ key: 'npcs', table: 'x_mythic_oracle_char_summary', column: 'total_npcs' });
+        ctx.query.ruleField({ key: 'chaos', table: 'x_mythic_oracle_char_summary', column: 'max_chaos', label: 'Mythic Chaos Factor', type: 'number' });
+        ctx.query.ruleField({ key: 'campaigns', table: 'x_mythic_oracle_char_summary', column: 'active_campaigns', label: 'Mythic Active Campaigns', type: 'number' });
+        ctx.query.ruleField({ key: 'npcs', table: 'x_mythic_oracle_char_summary', column: 'total_npcs', label: 'Mythic UNE Cast Size', type: 'number' });
+        ctx.query.sortKey({ key: 'chaos', table: 'x_mythic_oracle_char_summary', column: 'max_chaos', label: 'Mythic Chaos' });
+        ctx.query.sortKey({ key: 'campaigns', table: 'x_mythic_oracle_char_summary', column: 'active_campaigns', label: 'Mythic Campaigns' });
+    }
+
+    function refreshCharSummary(db, charId) {
+        if (!charId || typeof ctx.stores?.chats?.listChatsForChar !== 'function') return;
+        const chats = ctx.stores.chats.listChatsForChar(db, charId) || [];
+        const ids = chats.map(c => c.id).filter(Boolean);
+        let activeCampaigns = 0, maxChaos = 0, totalNpcs = 0;
+        const stmt = db.prepare('SELECT enabled, chaos, characters FROM x_mythic_oracle_chats WHERE chat_id = ?');
+        for (const cid of ids) {
+            const row = stmt.get(cid);
+            if (!row || !row.enabled) continue;
+            activeCampaigns++;
+            if (row.chaos > maxChaos) maxChaos = row.chaos;
+            totalNpcs += safeJson(row.characters, []).filter(c => c.active !== false).length;
+        }
+        if (activeCampaigns === 0) {
+            db.prepare('DELETE FROM x_mythic_oracle_char_summary WHERE char_id = ?').run(charId);
+        } else {
+            db.prepare(`INSERT INTO x_mythic_oracle_char_summary (char_id, active_campaigns, max_chaos, total_npcs, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(char_id) DO UPDATE SET
+                    active_campaigns = excluded.active_campaigns,
+                    max_chaos = excluded.max_chaos,
+                    total_npcs = excluded.total_npcs,
+                    updated_at = excluded.updated_at`).run(charId, activeCampaigns, maxChaos, totalNpcs, Date.now());
+        }
+        ctx.report(db, { entity: 'character', op: 'updated', ids: [charId], fields: [`${ID}.summary`] });
+    }
+
+    function charIdOfChat(db, chatId) {
+        try {
+            const row = ctx.stores?.chats?.getChatRow?.(db, chatId);
+            return row?.char_id || row?.charId || null;
+        } catch { return null; }
+    }
 
     // ---- Presets
     function listPresets(db) {
@@ -165,6 +231,8 @@ export function register(router, ctx) {
             next.pending ? JSON.stringify(next.pending) : null,
             now,
         );
+        const charId = charIdOfChat(db, chatId);
+        if (charId) refreshCharSummary(db, charId);
     }
 
     function addLog(db, chatId, kind, entry, seq = null) {
@@ -253,6 +321,48 @@ export function register(router, ctx) {
             events: [...(turn?.events || []), ...(pending?.events || [])],
             sceneCheck: pending?.sceneCheck || turn?.sceneCheck || null,
         };
+    }
+
+    // ---- Dynamic Virtual Lorebook (lore.candidates) & Chat Export (chat.export)
+    if (ctx.hooks) {
+        ctx.hooks.add('lore.candidates', (books, { db, chatId }) => {
+            if (!chatId || setting(db, 'virtualLorebook') === false) return undefined;
+            const state = readState(db, chatId);
+            if (!state.enabled) return undefined;
+            const entries = {};
+            let uid = 1;
+            for (const c of (state.characters || []).filter(x => x.active !== false)) {
+                const u = c.une || {};
+                const keys = keywordsFromText(c.name);
+                if (!keys.length) continue;
+                const lines = [`[Mythic UNE Profile — ${c.name} (${c.type || 'NPC'})]`];
+                if (u.modifier && u.noun) lines.push(`Archetype: ${u.modifier} ${u.noun} (${u.power_level || 'Comparable'})`);
+                if (u.motivation_verb) lines.push(`Motivation: ${u.motivation_verb} ${u.motivation_noun || ''}`.trim());
+                if (u.mood) lines.push(`Demeanor: ${u.mood}`);
+                if (u.discussion_focus) lines.push(`Likely Focus: ${u.discussion_focus}`);
+                if (c.notes) lines.push(`Notes: ${c.notes}`);
+                entries[String(uid)] = { uid, comment: `UNE: ${c.name}`, key: keys, content: lines.join('\n'), constant: false, disable: false };
+                uid++;
+            }
+            for (const t of (state.threads || []).filter(x => x.status !== 'resolved')) {
+                const keys = keywordsFromText(t.title);
+                if (!keys.length) continue;
+                entries[String(uid)] = { uid, comment: `Thread: ${t.title}`, key: keys, content: `[Active Mythic Plot Thread]: ${t.title}`, constant: false, disable: false };
+                uid++;
+            }
+            if (!Object.keys(entries).length) return undefined;
+            return [...(Array.isArray(books) ? books : []), { name: `ext:${ID}:cast`, data: { entries } }];
+        });
+
+        ctx.hooks.add('chat.export', (rows, { db, chatId }) => {
+            if (!chatId || !Array.isArray(rows) || !rows.length) return undefined;
+            const row = db.prepare('SELECT 1 FROM x_mythic_oracle_chats WHERE chat_id = ?').get(chatId);
+            if (!row) return undefined;
+            const state = readState(db, chatId);
+            const log = readLog(db, chatId, 100);
+            const header = { ...rows[0], mythic_oracle: { version: ctx.manifest.version, state, log } };
+            return [header, ...rows.slice(1)];
+        });
     }
 
     // ---- Prompt Blocks
@@ -433,9 +543,49 @@ export function register(router, ctx) {
         })();
     }
 
-    // Watch library writes: link saved user message seq to its turn, and trigger auto Scene Director on assistant replies
+    // Watch library writes: branch cloning, chat delete rollup, message seq linking & auto Scene Director
     ctx.events.on((records, { db }) => {
         for (const rec of records) {
+            // Branch-aware timeline cloning
+            if (rec.entity === 'chat' && rec.op === 'created' && rec.branchOf?.chatId && Array.isArray(rec.ids)) {
+                const srcId = rec.branchOf.chatId;
+                const branchSeq = rec.branchOf.seq;
+                const srcRow = db.prepare('SELECT * FROM x_mythic_oracle_chats WHERE chat_id = ?').get(srcId);
+                if (srcRow && srcRow.enabled) {
+                    const snap = db.prepare('SELECT state FROM x_mythic_oracle_snapshots WHERE chat_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1')
+                        .get(srcId, branchSeq);
+                    const base = snap ? safeJson(snap.state, null) : readState(db, srcId);
+                    const turns = db.prepare('SELECT msg_digest, seq, data, created_at FROM x_mythic_oracle_turns WHERE chat_id = ? AND (seq IS NULL OR seq <= ?)')
+                        .all(srcId, branchSeq);
+                    for (const newChatId of rec.ids) {
+                        db.transaction(() => {
+                            writeState(db, newChatId, {
+                                enabled: true,
+                                presetId: srcRow.preset_id || 'classic',
+                                chaos: base?.chaos ?? srcRow.chaos,
+                                sceneNumber: base?.sceneNumber ?? srcRow.scene_number,
+                                sceneSummary: base?.sceneSummary ?? srcRow.scene_summary,
+                                characters: base?.characters ?? safeJson(srcRow.characters, []),
+                                threads: base?.threads ?? safeJson(srcRow.threads, []),
+                                pending: null,
+                            });
+                            const insTurn = db.prepare('INSERT INTO x_mythic_oracle_turns (chat_id, msg_digest, seq, data, created_at) VALUES (?, ?, ?, ?, ?)');
+                            for (const t of turns) insTurn.run(newChatId, t.msg_digest, t.seq, t.data, t.created_at);
+                            addLog(db, newChatId, 'branch', {
+                                fromChatId: srcId,
+                                atSeq: branchSeq,
+                                summary: `Timeline branched from message #${branchSeq} (Chaos ${base?.chaos ?? srcRow.chaos})`,
+                            }, branchSeq);
+                            reportChat(db, newChatId, ['state', 'log']);
+                        })();
+                    }
+                }
+                continue;
+            }
+            if (rec.entity === 'chat' && rec.op === 'deleted' && rec.charId) {
+                refreshCharSummary(db, rec.charId);
+                continue;
+            }
             if (rec.entity !== 'message' || rec.op !== 'created' || !rec.chatId) continue;
             const chatId = rec.chatId;
             const state = readState(db, chatId);
@@ -482,6 +632,169 @@ export function register(router, ctx) {
     // =========================================================================
     // REST Routes (/api/ext/mythic-oracle/...)
     // =========================================================================
+
+    // ---- Global Atlas overview (shell.view) & Character Campaigns (character.details.tab)
+    router.get('/atlas', (req, res) => {
+        const rows = req.db.prepare('SELECT * FROM x_mythic_oracle_chats ORDER BY updated_at DESC LIMIT 200').all();
+        const campaigns = [];
+        const codex = [];
+        for (const r of rows) {
+            const chars = safeJson(r.characters, []);
+            const threads = safeJson(r.threads, []);
+            const chatMeta = ctx.stores?.chats?.getChatRow?.(req.db, r.chat_id) || null;
+            const names = ctx.prompt.names?.(req.db, r.chat_id) || null;
+            const camp = {
+                chatId: r.chat_id,
+                chatName: chatMeta?.name || r.chat_id,
+                charId: chatMeta?.char_id || null,
+                charName: names?.charName || '',
+                enabled: !!r.enabled,
+                presetId: r.preset_id,
+                chaos: clampChaos(r.chaos),
+                sceneNumber: r.scene_number,
+                sceneSummary: r.scene_summary,
+                activeNpcs: chars.filter(c => c.active !== false).length,
+                activeThreads: threads.filter(t => t.status !== 'resolved').length,
+                updatedAt: r.updated_at,
+            };
+            campaigns.push(camp);
+            for (const c of chars) codex.push({ ...c, chatId: r.chat_id, chatName: camp.chatName, charName: camp.charName });
+        }
+        res.json({ campaigns, codex, presets: listPresets(req.db) });
+    });
+
+    router.get('/characters/:charId/campaigns', (req, res) => {
+        const charId = req.params.charId;
+        const chats = ctx.stores?.chats?.listChatsForChar?.(req.db, charId) || [];
+        const stmt = req.db.prepare('SELECT * FROM x_mythic_oracle_chats WHERE chat_id = ?');
+        const campaigns = [];
+        for (const ch of chats) {
+            const r = stmt.get(ch.id);
+            if (!r) continue;
+            campaigns.push({
+                chatId: ch.id,
+                chatName: ch.name || ch.id,
+                enabled: !!r.enabled,
+                chaos: clampChaos(r.chaos),
+                sceneNumber: r.scene_number,
+                sceneSummary: r.scene_summary,
+                characters: safeJson(r.characters, []),
+                threads: safeJson(r.threads, []),
+                updatedAt: r.updated_at,
+            });
+        }
+        res.json({ charId, campaigns });
+    });
+
+    router.post('/une/roll', (req, res) => {
+        const presetData = getPresetData(req.db, req.body?.presetId);
+        res.json({ une: generateUneNpc(presetData.une, { rng: cryptoRng }) });
+    });
+
+    router.post('/lore/twist', (req, res) => {
+        const presetData = getPresetData(req.db, req.body?.presetId);
+        res.json({
+            meaning: rollMeaning(presetData.eventGeneration, cryptoRng),
+            event: generateRandomEvent({}, presetData, { rng: cryptoRng }),
+        });
+    });
+
+    router.post('/chats/:chatId/une/:npcId/promote', ctx.requireChat, (req, res) => {
+        const { chatId, npcId } = req.params;
+        const state = readState(req.db, chatId);
+        const npc = (state.characters || []).find(c => c.id === npcId);
+        if (!npc) return res.status(404).json({ error: 'NPC not found in this chat' });
+        if (!ctx.stores?.worlds?.createWorldEntry || !ctx.stores?.worldLinks?.ensureWorld) {
+            return res.status(501).json({ error: 'World store unavailable' });
+        }
+        const names = ctx.prompt.names?.(req.db, chatId) || null;
+        const headWorld = ctx.stores.worldLinks.headWorldFor?.(req.db, 'chat', chatId);
+        const worldName = String(req.body?.worldName || headWorld || `Mythic Cast - ${names?.charName || chatId}`).trim().slice(0, 100);
+        const u = npc.une || {};
+        const contentLines = [
+            `${npc.name} (${npc.type || 'NPC'})`,
+            u.modifier && u.noun ? `Archetype: ${u.modifier} ${u.noun} (${u.power_level || 'Comparable'})` : '',
+            u.motivation_verb ? `Motivation: ${u.motivation_verb} ${u.motivation_noun || ''}`.trim() : '',
+            u.mood ? `Demeanor: ${u.mood}` : '',
+            u.discussion_focus ? `Focus: ${u.discussion_focus}` : '',
+            npc.notes ? `Notes: ${npc.notes}` : '',
+        ].filter(Boolean).join('\n');
+
+        const created = req.db.transaction(() => {
+            ctx.stores.worldLinks.ensureWorld(req.db, worldName);
+            ctx.stores.worldLinks.applyWorldsFor?.(req.db, 'chat', chatId, { add: [worldName], ensure: true });
+            const entry = ctx.stores.worlds.createWorldEntry(req.db, worldName, {
+                comment: `Mythic UNE: ${npc.name}`,
+                key: keywordsFromText(npc.name),
+                keysecondary: [],
+                content: contentLines,
+                constant: false,
+                disable: false,
+                selective: true,
+            });
+            addLog(req.db, chatId, 'lore', { worldName, npcName: npc.name, summary: `Promoted ${npc.name} to lorebook "${worldName}"` });
+            reportChat(req.db, chatId, ['log']);
+            return entry;
+        })();
+        res.json({ worldName, entry: created });
+    });
+
+    router.post('/chats/:chatId/turns/:turnId/rolls/:rollIdx/reroll', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const turnId = Number.parseInt(req.params.turnId, 10);
+        const idx = Number.parseInt(req.params.rollIdx, 10);
+        const row = req.db.prepare('SELECT id, seq, data FROM x_mythic_oracle_turns WHERE id = ? AND chat_id = ?').get(turnId, chatId);
+        if (!row) return res.status(404).json({ error: 'Turn not found' });
+        const data = safeJson(row.data, {});
+        if (!Array.isArray(data.rolls) || idx < 0 || idx >= data.rolls.length) return res.status(400).json({ error: 'Invalid roll index' });
+
+        const state = readState(req.db, chatId);
+        const presetData = getPresetData(req.db, state.presetId);
+        const triggerMode = setting(req.db, 'eventTrigger') === 'chaos_die' ? 'chaos_die' : 'doubles';
+        const prev = data.rolls[idx];
+        const nextRoll = rollFateQuestion({ question: prev.question, odds: prev.odds, justification: prev.justification }, state.chaos, {
+            fateChart: presetData.fateChart,
+            eventTrigger: triggerMode,
+            rng: cryptoRng,
+        });
+        data.rolls[idx] = nextRoll;
+        let newEvent = null;
+        if (nextRoll.randomEventTriggered) {
+            newEvent = generateRandomEvent(state, presetData, { rng: cryptoRng });
+            data.events = [...(data.events || []), newEvent];
+        }
+        req.db.transaction(() => {
+            req.db.prepare('UPDATE x_mythic_oracle_turns SET data = ? WHERE id = ?').run(JSON.stringify(data), turnId);
+            if (newEvent?.newNpcs?.length) {
+                const cur = readState(req.db, chatId);
+                cur.characters.push(...newEvent.newNpcs);
+                writeState(req.db, chatId, cur);
+            }
+            addLog(req.db, chatId, 'reroll', { roll: nextRoll, summary: `Rerolled "${nextRoll.question}": ${prev.outcome} -> ${nextRoll.outcome} (d100=${nextRoll.roll})` }, row.seq);
+            reportChat(req.db, chatId, ['state', 'log']);
+        })();
+        res.json({ roll: nextRoll, event: newEvent });
+    });
+
+    router.patch('/chats/:chatId/turns/:turnId/rolls/:rollIdx/override', ctx.requireChat, (req, res) => {
+        const chatId = req.params.chatId;
+        const turnId = Number.parseInt(req.params.turnId, 10);
+        const idx = Number.parseInt(req.params.rollIdx, 10);
+        const outcome = String(req.body?.outcome || '');
+        if (!VALID_OUTCOMES.includes(outcome)) return res.status(400).json({ error: 'Invalid outcome' });
+        const row = req.db.prepare('SELECT id, seq, data FROM x_mythic_oracle_turns WHERE id = ? AND chat_id = ?').get(turnId, chatId);
+        if (!row) return res.status(404).json({ error: 'Turn not found' });
+        const data = safeJson(row.data, {});
+        if (!Array.isArray(data.rolls) || idx < 0 || idx >= data.rolls.length) return res.status(400).json({ error: 'Invalid roll index' });
+        const prev = data.rolls[idx].outcome;
+        data.rolls[idx] = { ...data.rolls[idx], outcome, exceptional: outcome.startsWith('Exceptional'), overridden: true };
+        req.db.transaction(() => {
+            req.db.prepare('UPDATE x_mythic_oracle_turns SET data = ? WHERE id = ?').run(JSON.stringify(data), turnId);
+            addLog(req.db, chatId, 'override', { summary: `Overrode "${data.rolls[idx].question}": ${prev} -> ${outcome}` }, row.seq);
+            reportChat(req.db, chatId, ['state', 'log']);
+        })();
+        res.json({ roll: data.rolls[idx] });
+    });
 
     router.get('/presets', (req, res) => {
         res.json({ presets: listPresets(req.db) });

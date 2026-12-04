@@ -4,6 +4,7 @@
 // composer/chat/message actions, OOC Assistant interactive roll block, commands, shortcuts, and settings.
 import { mountOraclePanel } from './panel.js';
 import { createDialogs, renderRollLine, renderEventCard } from './dialogs.js';
+import { mountAtlasView, renderCharacterCampaignTab } from './atlas.js';
 import { ODDS_LIST } from '../shared/tables.js';
 
 const ID = 'mythic-oracle';
@@ -120,9 +121,48 @@ export default {
             details.innerHTML = `
                 <summary><i class="fa-solid fa-dice-d20" aria-hidden="true"></i> Mythic Oracle: ${esc(labelBits.join(' · '))}</summary>
                 <div class="cl-reasoning-body">
-                    ${rolls.map(r => renderRollLine(r, esc)).join('')}
+                    ${rolls.map((r, idx) => `
+                        <div>
+                            ${renderRollLine(r, esc)}
+                            ${turn.id ? `<div class="mo-roll-tools">
+                                <button type="button" class="cl-cwin-btn-text" data-mo-reroll="${idx}"><i class="fa-solid fa-dice" aria-hidden="true"></i> Reroll</button>
+                                <button type="button" class="cl-cwin-btn-text" data-mo-flip="${idx}"><i class="fa-solid fa-repeat" aria-hidden="true"></i> Flip ${r.outcome.includes('Yes') ? 'No' : 'Yes'}</button>
+                                <button type="button" class="cl-cwin-btn-text" data-mo-regen><i class="fa-solid fa-rotate-right" aria-hidden="true"></i> Regen Reply</button>
+                            </div>` : ''}
+                        </div>`).join('')}
                     ${events.map(ev => renderEventCard(ev, esc)).join('')}
                 </div>`;
+            if (turn.id) {
+                for (const b of details.querySelectorAll('[data-mo-reroll]')) {
+                    b.addEventListener('click', async () => {
+                        const idx = Number(b.dataset.moReroll);
+                        b.disabled = true;
+                        try {
+                            const r = await call(`/chats/${encodeURIComponent(chatId)}/turns/${encodeURIComponent(turn.id)}/rolls/${idx}/reroll`, 'POST', {});
+                            CoreAPI.showToast(`Rerolled: ${r.roll.outcome} (d100=${r.roll.roll})`, 'info', 3500);
+                            cache.delete(chatId);
+                            ctx.messages.repaint(seq);
+                        } catch (e) { CoreAPI.showToast(`Reroll failed: ${e.message}`, 'error'); b.disabled = false; }
+                    });
+                }
+                for (const b of details.querySelectorAll('[data-mo-flip]')) {
+                    b.addEventListener('click', async () => {
+                        const idx = Number(b.dataset.moFlip);
+                        const cur = rolls[idx]?.outcome || 'No';
+                        const next = cur.includes('Yes') ? 'No' : 'Yes';
+                        b.disabled = true;
+                        try {
+                            await call(`/chats/${encodeURIComponent(chatId)}/turns/${encodeURIComponent(turn.id)}/rolls/${idx}/override`, 'PATCH', { outcome: next });
+                            CoreAPI.showToast(`Overrode verdict -> ${next}`, 'info', 3000);
+                            cache.delete(chatId);
+                            ctx.messages.repaint(seq);
+                        } catch (e) { CoreAPI.showToast(`Override failed: ${e.message}`, 'error'); b.disabled = false; }
+                    });
+                }
+                for (const b of details.querySelectorAll('[data-mo-regen]')) {
+                    b.addEventListener('click', () => void ctx.commands.run('chat.regenerate'));
+                }
+            }
             textEl.after(details);
         });
 
@@ -207,6 +247,64 @@ export default {
             },
         });
 
+        // ---- 5b. Full-screen Atlas (shell.view), Library Card Badge, Character Details Tab, Lore & Chat Card Actions
+        let atlasView = null;
+        ctx.ui.contribute('shell.view', {
+            id: 'atlas',
+            label: 'Mythic Atlas',
+            icon: 'fa-dice-d20',
+            render(el) { atlasView = mountAtlasView(el, ctx, { dialogs }); },
+            enter() { return atlasView?.refresh(); },
+            refresh() { return atlasView?.refresh(); },
+        });
+
+        ctx.ui.contribute('character.card.badge', {
+            id: 'chaos',
+            render(row) {
+                const meta = row?.ext?.[ID];
+                const campaigns = Number(meta?.campaigns || 0);
+                if (!campaigns) return null;
+                const chaos = Number(meta?.chaos || 5);
+                const tone = chaos >= 9 ? 'danger' : (chaos >= 7 ? 'warning' : 'accent');
+                return { icon: 'fa-dice-d20', label: `Chaos ${chaos}/9`, tone };
+            },
+        });
+
+        ctx.ui.contribute('character.details.tab', {
+            id: 'campaigns',
+            label: 'Mythic',
+            icon: 'fa-dice-d20',
+            render: (pane, tabCtx) => renderCharacterCampaignTab(pane, ctx, tabCtx),
+        });
+
+        ctx.ui.addAction('lore', {
+            id: 'roll-twist',
+            label: 'Mythic: Roll Lore Twist',
+            icon: 'fa-dice-d20',
+            run: async ({ entry }) => {
+                try {
+                    const r = await call('/lore/twist', 'POST', {});
+                    const label = entry?.comment || entry?.key?.[0] || 'Entry';
+                    CoreAPI.showToast(`Twist for "${label}": ${r.event.focus} — ${r.meaning.action} + ${r.meaning.subject} (${r.meaning.descriptor})`, 'info', 7000);
+                } catch (e) { CoreAPI.showToast(`Lore twist failed: ${e.message}`, 'error'); }
+            },
+        });
+
+        ctx.ui.addAction('chatCard', {
+            id: 'toggle-oracle',
+            label: 'Toggle Mythic Oracle',
+            icon: 'fa-dice-d20',
+            run: async ({ chatId }) => {
+                try {
+                    const cur = await call(`/chats/${encodeURIComponent(chatId)}`);
+                    const nextEnabled = !cur?.state?.enabled;
+                    await call(`/chats/${encodeURIComponent(chatId)}`, 'PATCH', { enabled: nextEnabled });
+                    cache.delete(chatId);
+                    CoreAPI.showToast(`Mythic Oracle ${nextEnabled ? 'enabled' : 'paused'} for this chat`, 'info', 3000);
+                } catch (e) { CoreAPI.showToast(`Toggle failed: ${e.message}`, 'error'); }
+            },
+        });
+
         // ---- 6. Commands & Keyboard Shortcuts
         ctx.commands.register('ask-fate', () => dialogs.openQuickFate(activeChatId), { title: 'Mythic Oracle: Ask Fate Chart' });
         ctx.commands.register('scene-check', async () => {
@@ -270,6 +368,10 @@ export default {
                 <div class="settings-row">
                     <label><input type="checkbox" class="cl-switch-input" data-mo-chk="autoSceneUpdate"><span class="cl-switch" aria-hidden="true"></span> Auto-update Scene, NPCs & Chaos after replies</label>
                     <span class="settings-hint">Runs a background Scene Director job after each reply to adjust Chaos Factor, track new NPCs (with UNE profiles), and update plot threads.</span>
+                </div>
+                <div class="settings-row">
+                    <label><input type="checkbox" class="cl-switch-input" data-mo-chk="virtualLorebook"><span class="cl-switch" aria-hidden="true"></span> Virtual Lorebook (inject UNE NPCs &amp; Threads on keyword match)</label>
+                    <span class="settings-hint">Exposes active UNE profiles and plot threads to Sigma's lore engine as <code>ext:mythic-oracle:cast</code> so off-screen NPCs activate automatically when mentioned.</span>
                 </div>
                 <div class="settings-row">
                     <label><input type="checkbox" class="cl-switch-input" data-mo-chk="strictAntiBias"><span class="cl-switch" aria-hidden="true"></span> Strict Anti-Sycophancy Calibration</label>
