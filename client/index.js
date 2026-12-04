@@ -5,7 +5,7 @@
 import { mountOraclePanel } from './panel.js';
 import { createDialogs, renderRollLine, renderEventCard } from './dialogs.js';
 import { mountAtlasView, renderCharacterCampaignTab } from './atlas.js';
-import { ODDS_LIST } from '../shared/tables.js';
+import { ODDS_LIST } from './constants.js';
 
 const ID = 'mythic-oracle';
 

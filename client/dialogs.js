@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Native Sigma dialogs for Mythic Oracle: Quick Fate, Oracle at This Message, and Preset Import/Export.
-import { ODDS_LIST } from '../shared/tables.js';
+import { ODDS_LIST } from './constants.js';
 
 export function outcomeTone(outcome) {
     if (outcome === 'Exceptional Yes') return 'is-exc-yes';

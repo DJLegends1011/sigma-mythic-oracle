@@ -117,6 +117,37 @@ test('mythic-oracle: real headless Sigma server + client host e2e', async () => 
         assert.equal(twist.status, 200);
         assert.ok(twist.body.meaning?.action && twist.body.meaning?.subject && twist.body.event?.focus);
 
+        // 8b. Verify every client ES module and stylesheet is actually served over HTTP /ext/mythic-oracle/*
+        // (page.boot() uses Node file:// imports, which would miss sibling-folder 404s like ../shared/*)
+        const visited = new Set();
+        const checkServedModule = async (relPosix) => {
+            const norm = path.posix.normalize(relPosix);
+            if (visited.has(norm)) return;
+            visited.add(norm);
+            const res = await fetch(`${sigma.base}/ext/mythic-oracle/${norm}`, {
+                headers: { cookie: sigma.session.cookie || '' },
+            });
+            assert.equal(res.status, 200, `GET /ext/mythic-oracle/${norm} returned ${res.status} (client import not served by Sigma)`);
+            const src = await res.text();
+            const re = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+            for (const m of src.matchAll(re)) {
+                const spec = m[1];
+                if (!spec.startsWith('.')) continue;
+                const target = path.posix.join(path.posix.dirname(norm), spec);
+                await checkServedModule(target);
+            }
+        };
+        await checkServedModule('client/index.js');
+        await checkServedModule('client/style.css');
+        assert.ok(visited.size >= 5, `expected >=5 client assets checked over HTTP, got ${visited.size}`);
+
+        // Verify client/constants.js ODDS_LIST stays in lockstep with shared/tables.js
+        const [{ ODDS_LIST: clientOdds }, { ODDS_LIST: sharedOdds }] = await Promise.all([
+            import(pathToFileURL(path.join(EXT_DIR, 'client/constants.js')).href),
+            import(pathToFileURL(path.join(EXT_DIR, 'shared/tables.js')).href),
+        ]);
+        assert.deepEqual(clientOdds, sharedOdds, 'client/constants.js ODDS_LIST drifted from shared/tables.js');
+
         // 9. Boot the real client extension host (page.mjs) and verify client/index.js loads cleanly
         page = await sigma.session.page();
         await page.boot();

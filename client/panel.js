@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Mythic Oracle — Tabbed GM Console (chat.window) powered by ctx.chats.follow.
-import { ODDS_LIST } from '../shared/tables.js';
+import { ODDS_LIST } from './constants.js';
 import { renderRollLine, renderEventCard } from './dialogs.js';
 
 const TABS = [
