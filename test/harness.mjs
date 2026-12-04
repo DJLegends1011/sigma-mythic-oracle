@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Mock Sigma ServerContext for the server-half tests (real better-sqlite3, ctx.report enforces a transaction).
 import { createRequire } from 'node:module';
 import { migrations, register } from '../server/index.js';

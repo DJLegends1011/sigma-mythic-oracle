@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Known vs stranger profiles: established characters keep a profile the model writes from the story,
 // strangers get UNE dice tagged 'rolled', and rolled traits reach prompts with UNE's interpret-or-drop hint.
 import test from 'node:test';

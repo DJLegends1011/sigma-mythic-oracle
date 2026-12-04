@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // LLM prompts, strict JSON extraction, and narrator directive formatting for Mythic Oracle.
 import { ODDS_LIST, DEFAULT_UNE } from './tables.js';
 import { normalizeOdds, clampChaos } from './engine.js';

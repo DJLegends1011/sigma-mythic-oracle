@@ -43,8 +43,35 @@ Use in any preset or prompt (or set placement to *Macro only*):
 - `Alt+Shift+S` — New Scene Check
 - `Alt+Shift+E` — Roll Random Event
 
+## What it reads, writes and sends
+
+Mythic Oracle has a **server half** (plain JavaScript, no compiled or native code) and a page half. It is a community extension, not made by the Σ team.
+
+**Sends, and where**
+- Only model calls, through Sigma's own LLM door (`ctx.llm`) to the connection **you** pick in its settings (or the one the chat uses). Four kinds of call exist, all for chats where you switched the Oracle on:
+  - **Fate Analyzer** (before your message is sent): the recent turns, your message, the campaign summary, tracked characters and threads.
+  - **Scene Director** (after each reply, swipe and regenerate): the recent turns plus the campaign state.
+  - **Initialize Scene** and **Describe from story** (only when you press them): the recent turns and that character's name and notes.
+- Nothing else leaves your machine: the extension makes no `fetch` of its own and talks to no other host.
+
+**Writes**
+- Its own tables in your library database, all named `x_mythic_oracle_*`: per-chat campaign state (Chaos, scene, characters, threads), analyzed turns and their rolls, per-reply snapshots for swipes and branches, the roll log, your custom presets, and a per-character summary for the library filters.
+- **Lorebook entries**, only when you press **Promote to Lorebook** (into the chat's lorebook, or a new `Mythic Cast - <character>` book it links to the chat).
+- Its own settings (`ext:mythic-oracle:*`).
+- It never edits your messages: the softening check only reads the finished reply.
+
+**Reads**
+- The chat's messages, the character and persona names, and lorebook entries you run **Roll Lore Twist** on.
+
+**Clearing it:** switch the Oracle off for a chat to stop all calls for it; deleting a chat deletes its Oracle rows with it. Turning the extension off does not undo lorebook entries it already created.
+
+## Licence
+
+Copyright (C) 2026 DJLegends. Mythic Oracle is free software under the **GNU Affero General Public License v3.0 only** ([`LICENSE`](LICENSE)). It is an independent port of NeoTavern's AGPL-3.0 *Mythic Agents* extension, so it carries the same licence.
+
 ## Credits
 
 - **Mythic Game Master Emulator** by Tana Pigeon / [Word Mill Games](https://www.wordmillgames.com/mythic-gme.html)
 - **UNE (The Universal NPC Emulator)** by Zach Best / [Conjecture Games](https://www.drivethrucards.com/en/product/134163/une-the-universal-npc-emulator-rev)
-- Inspired by **Mythic Agents** in NeoTavern by `bmen25124`
+- **Mythic Agents** for [NeoTavern](https://github.com/NeoTavern/NeoTavern-Frontend) by `bmen25124` ([source](https://github.com/NeoTavern/NeoTavern-Frontend/tree/main/src/extensions/built-in/mythic-agents), AGPL-3.0): the original idea of splitting a turn around a real Fate roll, the Scene Director, UNE characters and the Theme Preset format this extension imports. Mythic Oracle is a fresh JavaScript implementation for Project Σ, written against that design.
+- The Fate Chart, Event Focus, Meaning and UNE tables follow the published Mythic GME 2e and UNE books. Buy or download the originals: they explain how to interpret every roll far better than any app can. *Mythic Game Master Emulator* is a product of Word Mill Games and *UNE* of Conjecture Games; this extension is not affiliated with or endorsed by either.

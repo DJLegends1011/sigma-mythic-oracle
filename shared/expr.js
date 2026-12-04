@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Zero-dependency safe recursive-descent parser & evaluator for Event Focus action expressions.
 // Grammar:
 //   expr    := orExpr

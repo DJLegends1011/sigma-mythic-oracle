@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Native Sigma dialogs for Mythic Oracle: Quick Fate, Oracle at This Message, and Preset Import/Export.
 import { ODDS_LIST } from './constants.js';
 

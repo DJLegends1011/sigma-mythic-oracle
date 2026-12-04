@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // v0.3.0 regressions: swipe/regenerate sync, reply.final softening audit + strict retry, past-turn reroll,
 // branch cloning without unsent turns, verdict placement, full preset editor routes, lore twist for an entry, bounds.
 import test from 'node:test';

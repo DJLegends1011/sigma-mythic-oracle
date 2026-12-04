@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Mythic Oracle — Server half for Project Σ (API 2.12+).
 // Provides SQLite persistence with FK cascade, real crypto d100 Fate/Chaos/UNE engine,
 // prompt blocks, custom macros, OOC Assistant context source, and background Scene Director jobs.

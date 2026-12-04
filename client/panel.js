@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Mythic Oracle — Tabbed GM Console (chat.window) powered by ctx.chats.follow.
 import { ODDS_LIST } from './constants.js';
 import { renderRollLine, renderEventCard } from './dialogs.js';

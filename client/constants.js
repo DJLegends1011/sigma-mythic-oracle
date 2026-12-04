@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Client-side Mythic GME 2e constants (kept inside client/ because Sigma only serves client/ and style/ under /ext/<id>/).
 export const ODDS_LIST = Object.freeze([
     'Impossible',

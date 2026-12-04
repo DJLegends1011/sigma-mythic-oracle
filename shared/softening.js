@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Anti-softening audit: spots a narrator reply that rescues a locked 'No' / 'Exceptional No'.
 // Pure and synchronous, because Sigma's reply.final pipeline is synchronous (server/routes/chats.js runHook).
 

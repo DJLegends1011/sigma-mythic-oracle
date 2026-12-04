@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Mythic Oracle — Client half for Project Σ (API 2.12+).
 // Wires composer.send pre-flight analyzer, message.enhance badges (reroll / flip / strict regenerate),
 // swipe & regenerate sync, tabbed chat.window, actions, OOC Assistant roll block, commands, shortcuts, settings.

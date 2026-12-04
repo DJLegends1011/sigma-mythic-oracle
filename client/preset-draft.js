@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // DOM-free helpers behind the Atlas Preset Editor (unit-tested in test/v030.test.mjs).
 import { ODDS_LIST } from './constants.js';
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Pure Mythic GME 2e + UNE engine. Zero external dependencies, works identically in Node and browser.
 import { DEFAULT_FATE_CHART, DEFAULT_EVENT_GENERATION, DEFAULT_UNE, BUILTIN_PRESETS, ODDS_LIST } from './tables.js';
 import { parseExpr, evalExpr } from './expr.js';

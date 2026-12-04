@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Mythic GME 2e + UNE (Universal NPC Emulator) tables and built-in theme presets.
 // All probabilities are on a genuine 1..100 d100 scale (Chaos Factor 1..9 x 11 Odds levels).
 

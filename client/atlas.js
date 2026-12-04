@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 // Mythic Oracle — Full-screen GM Atlas (shell.view) + Character Details Campaign Tab.
 // Atlas tabs: Campaigns, UNE Codex, Preset Editor (every table of a Theme Preset, no raw JSON needed).
 import { ODDS_LIST } from './constants.js';
