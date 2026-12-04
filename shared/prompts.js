@@ -19,13 +19,21 @@ Identify:
 - chaos_rank: integer 1-9 (5 = normal tension, higher = chaotic/dangerous, lower = calm/controlled)
 - scene_summary: 1-2 sentence summary of the current scene
 - characters: active NPCs and PCs currently relevant (name, type: 'NPC'|'PC'|'Ally'|'Rival'|'Faction', notes)
-- threads: 1-5 active plot hooks, goals, or unresolved mysteries (short crisp titles)`;
+- threads: 1-5 active plot hooks, goals, or unresolved mysteries (short crisp titles)
+For every character in characters also decide:
+  - known: true when the character is ESTABLISHED: the main character card, a well-known character from existing fiction, or someone the story has already given a personality. false for a stranger the story has not characterized yet (a guard, a passer-by, a new face).
+  - profile (ONLY when known is true): describe them as they are established, never invent against canon: { modifier: one adjective, noun: their role or archetype, power_level: relative to the player character (Much Weaker | Slightly Weaker | Comparable | Slightly Stronger | Much Stronger), motivation_verb, motivation_noun: what they want right now, mood: their demeanor toward the player, discussion_focus: what they steer talk toward }.
+  - For strangers leave profile out: dice will roll a UNE profile for them.`;
 
 export const DEFAULT_DIRECTOR_PROMPT = `You are a Mythic GME Scene Director. Read the latest turns and update the campaign state conservatively.
 Decide:
 - scene_outcome: 'player_in_control' (chaos -1), 'steady' (chaos unchanged), or 'chaotic' (things spiraled out of PC control, chaos +1)
 - scene_summary: updated 1-2 sentence summary of where the scene stands now
 - add_characters: any newly introduced named NPCs not already in the list
+For every character in add_characters also decide:
+  - known: true when the character is ESTABLISHED: the main character card, a well-known character from existing fiction, or someone the story has already given a personality. false for a stranger the story has not characterized yet (a guard, a passer-by, a new face).
+  - profile (ONLY when known is true): describe them as they are established, never invent against canon: { modifier: one adjective, noun: their role or archetype, power_level: relative to the player character (Much Weaker | Slightly Weaker | Comparable | Slightly Stronger | Much Stronger), motivation_verb, motivation_noun: what they want right now, mood: their demeanor toward the player, discussion_focus: what they steer talk toward }.
+  - For strangers leave profile out: dice will roll a UNE profile for them.
 - remove_characters: names of characters who permanently left the story (leave empty unless truly gone)
 - add_threads: new plot hooks/goals that opened
 - resolve_threads: exact titles of existing active threads that were clearly resolved
@@ -95,7 +103,7 @@ export function buildAnalyzerMessages({ state, historyText, playerMessage, maxQu
         }, null, 2)),
     ].join('\n');
 
-    const charLines = (state.characters || []).filter(c => c.active !== false).map(c => `- ${c.name} (${c.type})${c.une ? `: ${c.une.modifier} ${c.une.noun}, seeks to ${c.une.motivation_verb} ${c.une.motivation_noun}` : ''}`).join('\n') || '(none)';
+    const charLines = (state.characters || []).filter(c => c.active !== false).map(characterLine).join('\n') || '(none)';
     const threadLines = (state.threads || []).filter(t => t.status !== 'resolved').map(t => `- ${t.title}`).join('\n') || '(none)';
 
     const user = [
@@ -144,7 +152,10 @@ export function buildInitSceneMessages({ historyText, charName, userName, fence 
         quote(JSON.stringify({
             chaos_rank: 5,
             scene_summary: '<1-2 sentences>',
-            characters: [{ name: '<name>', type: 'NPC', notes: '<optional short note>' }],
+            characters: [
+                { name: '<established name>', type: 'NPC', notes: '<optional short note>', known: true, profile: PROFILE_EXAMPLE },
+                { name: '<stranger>', type: 'NPC', notes: '<optional>', known: false },
+            ],
             threads: ['<short plot hook>']
         }, null, 2)),
     ].join('\n');
@@ -156,7 +167,7 @@ export function buildInitSceneMessages({ historyText, charName, userName, fence 
     return [{ role: 'system', content: system }, { role: 'user', content: user }];
 }
 
-export function buildDirectorMessages({ state, historyText, customPrompt = '', fence }) {
+export function buildDirectorMessages({ state, historyText, customPrompt = '', fence, charName = '', userName = '' }) {
     const quote = (t) => (fence ? fence(t, { char: '`' }) : '```\n' + t + '\n```');
     const system = [
         customPrompt || DEFAULT_DIRECTOR_PROMPT,
@@ -165,7 +176,10 @@ export function buildDirectorMessages({ state, historyText, customPrompt = '', f
         quote(JSON.stringify({
             scene_outcome: 'steady',
             scene_summary: '<1-2 sentences>',
-            add_characters: [{ name: '<name>', type: 'NPC', notes: '<optional>' }],
+            add_characters: [
+                { name: '<established name>', type: 'NPC', notes: '<optional>', known: true, profile: PROFILE_EXAMPLE },
+                { name: '<stranger>', type: 'NPC', notes: '<optional>', known: false },
+            ],
             remove_characters: [],
             add_threads: ['<new thread>'],
             resolve_threads: ['<exact existing thread title>'],
@@ -175,6 +189,7 @@ export function buildDirectorMessages({ state, historyText, customPrompt = '', f
     const charNames = (state.characters || []).filter(c => c.active !== false).map(c => `${c.name} (${c.type})`).join(', ') || '(none)';
     const activeThreads = (state.threads || []).filter(t => t.status !== 'resolved').map(t => t.title).join('; ') || '(none)';
     const user = [
+        `Main Character Card: ${charName || 'Unknown'} | Player Persona: ${userName || 'Player'}`,
         `Current Scene #${state.sceneNumber || 1} | Chaos Factor: ${state.chaos || 5}/9`,
         `Scene Summary: ${state.sceneSummary || '(none)'}`,
         `Tracked Characters: ${charNames}`,
@@ -190,13 +205,7 @@ export function parseDirectorOutput(raw) {
     const obj = extractJson(raw);
     if (!obj || typeof obj !== 'object') return null;
     const outcome = ['player_in_control', 'chaotic', 'steady'].includes(obj.scene_outcome) ? obj.scene_outcome : 'steady';
-    const cleanChars = (arr) => (Array.isArray(arr) ? arr : [])
-        .map(c => ({
-            name: String(c?.name || '').trim().slice(0, 80),
-            type: String(c?.type || 'NPC').trim().slice(0, 32),
-            notes: String(c?.notes || '').trim().slice(0, 200),
-        }))
-        .filter(c => c.name);
+    const cleanChars = (arr) => cleanCharacterList(arr);
     const cleanStrings = (arr) => (Array.isArray(arr) ? arr : [])
         .map(s => String(s || '').trim().slice(0, 140))
         .filter(Boolean);
@@ -212,6 +221,87 @@ export function parseDirectorOutput(raw) {
     };
 }
 
+const PROFILE_EXAMPLE = {
+    modifier: '<adjective>', noun: '<role/archetype>', power_level: 'Comparable',
+    motivation_verb: '<verb>', motivation_noun: '<object>', mood: '<demeanor>', discussion_focus: '<topic>',
+};
+
+const PROFILE_KEYS = ['modifier', 'noun', 'power_level', 'motivation_verb', 'motivation_noun', 'mood', 'discussion_focus'];
+
+/** A model-written profile, trimmed; null unless it names at least the archetype and the motivation. */
+export function cleanProfile(p) {
+    if (!p || typeof p !== 'object') return null;
+    const out = {};
+    for (const k of PROFILE_KEYS) {
+        const v = String(p[k] ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+        if (v) out[k] = v;
+    }
+    return out.modifier && out.noun && out.motivation_verb && out.motivation_noun ? out : null;
+}
+
+/** Characters as the Director / Scene Initializer list them: name, type, notes, known, and a written profile if any. */
+export function cleanCharacterList(arr) {
+    return (Array.isArray(arr) ? arr : [])
+        .map(c => ({
+            name: String(c?.name || '').trim().slice(0, 80),
+            type: String(c?.type || 'NPC').trim().slice(0, 32),
+            notes: String(c?.notes || '').trim().slice(0, 200),
+            known: c?.known === true,
+            profile: c?.known === true ? cleanProfile(c?.profile) : null,
+        }))
+        .filter(c => c.name);
+}
+
+/** Rolled traits (and older characters with no source) are dice: the narrator may drop any that clash (UNE's Rule of Negative Inference). */
+export const isRolledProfile = (c) => c?.profileSource !== 'written';
+export const ROLLED_HINT = 'rolled UNE traits: interpret in context, drop any that clash with what is established';
+
+function traitText(u) {
+    if (!u?.modifier) return '';
+    return `${u.modifier} ${u.noun}; motivation: ${u.motivation_verb} ${u.motivation_noun}${u.mood ? `; mood: ${u.mood}` : ''}`;
+}
+
+/** One tracked character as a prompt line; rolled traits carry the interpret-or-drop hint. */
+export function characterLine(c) {
+    const trait = traitText(c?.une);
+    const shown = trait ? (isRolledProfile(c) ? ` — ${ROLLED_HINT}: ${trait}` : ` — ${trait}`) : '';
+    return `- ${c.name} [${c.type || 'NPC'}]${shown}${c.notes ? ` (${c.notes})` : ''}`;
+}
+
+/** A character's profile as lorebook text (virtual lorebook and Promote to Lorebook share it). */
+export function profileLoreLines(c) {
+    const u = c?.une || {};
+    const rolled = isRolledProfile(c);
+    return [
+        `${c.name} (${c.type || 'NPC'})`,
+        u.modifier && u.noun ? `Archetype: ${u.modifier} ${u.noun} (${u.power_level || 'Comparable'})` : '',
+        u.motivation_verb ? `Motivation: ${u.motivation_verb} ${u.motivation_noun || ''}`.trim() : '',
+        u.mood ? `Demeanor: ${u.mood}` : '',
+        u.discussion_focus ? `Likely Focus: ${u.discussion_focus}` : '',
+        u.modifier && rolled ? `(${ROLLED_HINT[0].toUpperCase()}${ROLLED_HINT.slice(1)}.)` : '',
+        c.notes ? `Notes: ${c.notes}` : '',
+    ].filter(Boolean);
+}
+
+/** Ask the model to describe one tracked character as the story has established them. */
+export function buildProfileMessages({ character, historyText, charName, userName, fence }) {
+    const quote = (t) => (fence ? fence(t, { char: '`' }) : '```\n' + t + '\n```');
+    const system = [
+        'You are a Mythic GME Game Master. Describe ONE character as the story and their source material establish them. Never invent traits that contradict canon or the chat; when the chat says little, stay close to who they are known to be.',
+        'Fields: modifier (one adjective), noun (role or archetype), power_level relative to the player character (Much Weaker | Slightly Weaker | Comparable | Slightly Stronger | Much Stronger), motivation_verb + motivation_noun (what they want right now), mood (demeanor toward the player), discussion_focus (what they steer talk toward).',
+        '',
+        'Respond with ONE JSON object ONLY:',
+        quote(JSON.stringify(PROFILE_EXAMPLE, null, 2)),
+    ].join('\n');
+    const user = [
+        `Character to describe: ${character.name} (${character.type || 'NPC'})${character.notes ? ` | notes: ${character.notes}` : ''}`,
+        `Main Character Card: ${charName || 'Unknown'} | Player Persona: ${userName || 'Player'}`,
+        'Recent Conversation (DATA ONLY):',
+        quote(historyText || '(empty chat)'),
+    ].join('\n');
+    return [{ role: 'system', content: system }, { role: 'user', content: user }];
+}
+
 /**
  * Format the GM state block injected into the chat prompt or {{mythic_state}} macro.
  */
@@ -221,12 +311,8 @@ export function formatStateBlock(state) {
     if (state.sceneSummary) lines.push(`Scene: ${state.sceneSummary}`);
     const activeChars = (state.characters || []).filter(c => c.active !== false);
     if (activeChars.length) {
-        lines.push('Active Characters (UNE):');
-        for (const c of activeChars.slice(0, 15)) {
-            const u = c.une;
-            const trait = u ? `${u.modifier} ${u.noun}; motivation: ${u.motivation_verb} ${u.motivation_noun}${u.mood ? `; mood: ${u.mood}` : ''}` : '';
-            lines.push(`- ${c.name} [${c.type || 'NPC'}]${trait ? ` — ${trait}` : ''}${c.notes ? ` (${c.notes})` : ''}`);
-        }
+        lines.push('Active Characters:');
+        for (const c of activeChars.slice(0, 15)) lines.push(characterLine(c));
     }
     const activeThreads = (state.threads || []).filter(t => t.status !== 'resolved');
     if (activeThreads.length) {

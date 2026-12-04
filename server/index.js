@@ -11,6 +11,7 @@ import {
 import {
     buildAnalyzerMessages, parseAnalyzerOutput, buildInitSceneMessages,
     buildDirectorMessages, parseDirectorOutput, formatStateBlock, formatVerdictBlock, extractJson,
+    cleanCharacterList, cleanProfile, buildProfileMessages, characterLine, profileLoreLines,
 } from '../shared/prompts.js';
 import { detectSoftening } from '../shared/softening.js';
 
@@ -392,16 +393,11 @@ export function register(router, ctx) {
             const entries = {};
             let uid = 1;
             for (const c of (state.characters || []).filter(x => x.active !== false)) {
-                const u = c.une || {};
                 const keys = keywordsFromText(c.name);
                 if (!keys.length) continue;
-                const lines = [`[Mythic UNE Profile — ${c.name} (${c.type || 'NPC'})]`];
-                if (u.modifier && u.noun) lines.push(`Archetype: ${u.modifier} ${u.noun} (${u.power_level || 'Comparable'})`);
-                if (u.motivation_verb) lines.push(`Motivation: ${u.motivation_verb} ${u.motivation_noun || ''}`.trim());
-                if (u.mood) lines.push(`Demeanor: ${u.mood}`);
-                if (u.discussion_focus) lines.push(`Likely Focus: ${u.discussion_focus}`);
-                if (c.notes) lines.push(`Notes: ${c.notes}`);
-                entries[String(uid)] = { uid, comment: `UNE: ${c.name}`, key: keys, content: lines.join('\n'), constant: false, disable: false };
+                const [head, ...rest] = profileLoreLines(c);
+                const lines = [`[Mythic Profile — ${head}]`, ...rest];
+                entries[String(uid)] = { uid, comment: `Mythic: ${c.name}`, key: keys, content: lines.join('\n'), constant: false, disable: false };
                 uid++;
             }
             for (const t of (state.threads || []).filter(x => x.status !== 'resolved')) {
@@ -512,7 +508,7 @@ export function register(router, ctx) {
     ctx.macros.add('mythic_characters', ({ db, chatId }) => {
         if (!chatId) return '';
         const list = (readState(db, chatId).characters || []).filter(c => c.active !== false)
-            .map(c => `- ${c.name} (${c.type})${c.une ? `: ${c.une.modifier} ${c.une.noun} — ${c.une.motivation_verb} ${c.une.motivation_noun}` : ''}`);
+            .map(characterLine);
         return list.join('\n');
     });
     ctx.macros.add('mythic_verdict', ({ db, chatId }) => {
@@ -546,6 +542,13 @@ export function register(router, ctx) {
 
     // ---- Background Scene Director Job
     const directorKey = (chatId) => `director:${chatId}`;
+
+    // Established characters keep the profile the model wrote from the story; strangers get UNE dice
+    // (UNE is for the game "stuck on who?"; its Rule of Negative Inference drops rolled terms that clash).
+    function profileFor(c, presetData) {
+        if (c?.known && c.profile) return { une: { ...c.profile }, profileSource: 'written' };
+        return { une: generateUneNpc(presetData.une, { rng: cryptoRng }), profileSource: 'rolled' };
+    }
     const isWorking = (db, chatId) => ctx.jobs.list(db).some(j => j.key === directorKey(chatId) && (j.status === 'queued' || j.status === 'running'));
 
     // A reply's own snapshot says the Director already read it (set when a pass writes, restored by a swipe back)
@@ -568,6 +571,8 @@ export function register(router, ctx) {
             historyText,
             customPrompt: setting(db, 'directorPrompt'),
             fence: ctx.prompt.fence,
+            charName: chat.charName,
+            userName: chat.userName,
         });
 
         const ans = await ctx.llm.chat(db, {
@@ -611,7 +616,7 @@ export function register(router, ctx) {
                         name: add.name,
                         type: add.type || 'NPC',
                         notes: add.notes || '',
-                        une: generateUneNpc(presetData.une, { rng: cryptoRng }),
+                        ...profileFor(add, presetData),
                         active: true,
                     };
                     cur.characters.push(npc);
@@ -854,21 +859,13 @@ export function register(router, ctx) {
         const names = ctx.prompt.names?.(req.db, chatId) || null;
         const headWorld = ctx.stores.worldLinks.headWorldFor?.(req.db, 'chat', chatId);
         const worldName = String(req.body?.worldName || headWorld || `Mythic Cast - ${names?.charName || chatId}`).trim().slice(0, 100);
-        const u = npc.une || {};
-        const contentLines = [
-            `${npc.name} (${npc.type || 'NPC'})`,
-            u.modifier && u.noun ? `Archetype: ${u.modifier} ${u.noun} (${u.power_level || 'Comparable'})` : '',
-            u.motivation_verb ? `Motivation: ${u.motivation_verb} ${u.motivation_noun || ''}`.trim() : '',
-            u.mood ? `Demeanor: ${u.mood}` : '',
-            u.discussion_focus ? `Focus: ${u.discussion_focus}` : '',
-            npc.notes ? `Notes: ${npc.notes}` : '',
-        ].filter(Boolean).join('\n');
+        const contentLines = profileLoreLines(npc).join('\n');
 
         const created = req.db.transaction(() => {
             ctx.stores.worldLinks.ensureWorld(req.db, worldName);
             ctx.stores.worldLinks.applyWorldsFor?.(req.db, 'chat', chatId, { add: [worldName], ensure: true });
             const entry = ctx.stores.worlds.createWorldEntry(req.db, worldName, {
-                comment: `Mythic UNE: ${npc.name}`,
+                comment: `Mythic: ${npc.name}`,
                 key: keywordsFromText(npc.name),
                 keysecondary: [],
                 content: contentLines,
@@ -1261,6 +1258,7 @@ export function register(router, ctx) {
             type,
             notes: String(req.body?.notes || '').trim(),
             une,
+            profileSource: 'rolled',
             active: true,
         };
         if (req.body?.add !== false) {
@@ -1275,6 +1273,53 @@ export function register(router, ctx) {
                 reportChat(req.db, chatId, ['state', 'log']);
             })();
         }
+        res.json({ npc });
+    });
+
+    // ---- One tracked character's profile: roll fresh UNE dice, or have the model describe them from the story
+    function updateNpc(db, chatId, npcId, patch, summary) {
+        return db.transaction(() => {
+            const cur = readState(db, chatId);
+            const npc = cur.characters.find(c => c.id === npcId);
+            if (!npc) return null;
+            Object.assign(npc, patch);
+            writeState(db, chatId, cur);
+            addLog(db, chatId, 'une', { npc, summary: summary(npc) });
+            reportChat(db, chatId, ['state', 'log']);
+            return npc;
+        })();
+    }
+
+    router.post('/chats/:chatId/une/:npcId/reroll', ctx.requireChat, (req, res) => {
+        const { chatId, npcId } = req.params;
+        const presetData = getPresetData(req.db, readState(req.db, chatId).presetId);
+        const npc = updateNpc(req.db, chatId, npcId, { une: generateUneNpc(presetData.une, { rng: cryptoRng }), profileSource: 'rolled' },
+            (n) => `Rolled UNE traits for ${n.name}: ${n.une.modifier} ${n.une.noun}`);
+        if (!npc) return res.status(404).json({ error: 'NPC not found in this chat' });
+        res.json({ npc });
+    });
+
+    router.post('/chats/:chatId/une/:npcId/describe', ctx.requireChat, async (req, res) => {
+        const { chatId, npcId } = req.params;
+        const character = readState(req.db, chatId).characters.find(c => c.id === npcId);
+        if (!character) return res.status(404).json({ error: 'NPC not found in this chat' });
+        const { text: historyText, chat } = recentHistoryText(req.db, chatId, clampInt(setting(req.db, 'historyTurns'), 4, 30, 10));
+        let ans;
+        try {
+            ans = await ctx.llm.chat(req.db, {
+                messages: buildProfileMessages({ character, historyText, charName: chat?.charName, userName: chat?.userName, fence: ctx.prompt.fence }),
+                profileSetting: 'directorProfileId',
+                chatId,
+                params: llmParams(req.db, { json: true }),
+            });
+        } catch (e) {
+            return res.status(502).json({ error: e?.message || 'Profile model call failed' });
+        }
+        const profile = cleanProfile(extractJson(ans.content));
+        if (!profile) return res.status(502).json({ error: 'The model did not return a usable profile (needs modifier, noun and a motivation)' });
+        const npc = updateNpc(req.db, chatId, npcId, { une: profile, profileSource: 'written' },
+            (n) => `Described ${n.name} from the story: ${profile.modifier} ${profile.noun}`);
+        if (!npc) return res.status(404).json({ error: 'NPC was removed meanwhile' });
         res.json({ npc });
     });
 
@@ -1312,14 +1357,14 @@ export function register(router, ctx) {
             if (obj.chaos_rank != null) cur.chaos = clampChaos(obj.chaos_rank);
             if (typeof obj.scene_summary === 'string') cur.sceneSummary = obj.scene_summary.trim().slice(0, 500);
             if (Array.isArray(obj.characters)) {
-                cur.characters = obj.characters.slice(0, 20).map(c => ({
+                cur.characters = cleanCharacterList(obj.characters.slice(0, 20)).map(c => ({
                     id: `npc_${crypto.randomBytes(4).toString('hex')}`,
-                    name: String(c?.name || '').trim().slice(0, 80),
-                    type: String(c?.type || 'NPC').trim().slice(0, 32),
-                    notes: String(c?.notes || '').trim().slice(0, 200),
-                    une: generateUneNpc(presetData.une, { rng: cryptoRng }),
+                    name: c.name,
+                    type: c.type,
+                    notes: c.notes,
+                    ...profileFor(c, presetData),
                     active: true,
-                })).filter(c => c.name);
+                }));
             }
             if (Array.isArray(obj.threads)) {
                 cur.threads = obj.threads.slice(0, 15).map(t => ({

@@ -2,6 +2,6 @@
     "type": "module",
     "license": "MIT",
     "scripts": {
-        "test": "node --test test/engine.test.mjs test/server.test.mjs test/v030.test.mjs && node --test test/e2e.test.mjs"
+        "test": "node --test test/engine.test.mjs test/server.test.mjs test/v030.test.mjs test/profiles.test.mjs && node --test test/e2e.test.mjs"
     }
 }

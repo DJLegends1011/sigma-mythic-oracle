@@ -359,6 +359,7 @@ export function generateRandomEvent(scene = {}, presetData = null, opts = {}) {
                     name: `New ${une.modifier} ${une.noun}`,
                     type,
                     une,
+                    profileSource: 'rolled',
                     active: true,
                 });
             }
